@@ -1,13 +1,15 @@
 import functools
-import inspect
 import logging
 import re
 import sys
-from collections.abc import Callable
+lazy import inspect
+lazy from collections.abc import Callable
 
 import loguru
 
 from app.const import LOGS_DIR
+from app.log_archive import on_log_rotation
+lazy from app.config import GlobalConfig
 
 logger: loguru.Logger = loguru.logger
 
@@ -65,9 +67,7 @@ logger.remove()
 
 @functools.cache
 def get_log_level() -> int:
-    from app.config import Config
-
-    return logger.level(Config.load().log_level).no
+    return logger.level(GlobalConfig.load().log_level).no
 
 
 def log_level_filter() -> Callable[[loguru.Record], bool]:
@@ -81,7 +81,7 @@ def log_level_filter() -> Callable[[loguru.Record], bool]:
 
 
 if sys.stdout:
-    logger.add(
+    stdout_id = logger.add(
         sys.stdout,
         level="DEBUG",
         diagnose=False,
@@ -90,9 +90,10 @@ if sys.stdout:
         filter=log_level_filter(),
     )
 
-logger.add(
+file_id = logger.add(
     str(LOGS_DIR / "{time:YYYY-MM-DD}.log"),
     rotation="00:00",
+    retention=on_log_rotation,
     level="DEBUG",
     diagnose=False,
     enqueue=True,

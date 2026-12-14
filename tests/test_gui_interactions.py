@@ -1,10 +1,12 @@
 import os
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import anyio
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon, QImage
@@ -12,14 +14,11 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QWidget
 
 import app.gui.config.editor as editor_module
-import app.gui.controller as controller_module
-import app.wplace as wplace_module
+import app.gui.runtime as runtime_module
 from app.gui.config.area_editor_dialog import AreaEditorDialog
-from app.gui.controller import Controller
 from app.gui.main_window import MainWindow
 from app.gui.runtime import TaskRuntime
 from app.gui.tray_icon import AppTrayIcon
-from app.i18n import tr
 
 
 @pytest.fixture
@@ -89,7 +88,8 @@ def test_empty_image_preview_opens_file_picker_from_config_editor(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    monkeypatch.setattr(editor_module, "CONFIG_FILE", tmp_path / "config.json")
+    monkeypatch.setattr(editor_module, "GLOBAL_CONFIG_FILE", tmp_path / "global.json")
+    monkeypatch.setattr(editor_module, "USERS_CONFIG_FILE", tmp_path / "users.json")
     monkeypatch.setattr(editor_module, "TEMPLATES_DIR", tmp_path / "templates")
     selected_image = tmp_path / "selected.png"
     _write_image(selected_image, Qt.GlobalColor.green)
@@ -101,6 +101,8 @@ def test_empty_image_preview_opens_file_picker_from_config_editor(
 
     editor = editor_module.ConfigEditorWidget()
     editor.show()
+    editor.finish_pending_save()
+    editor.add_user_btn.click()
     qt_app.processEvents()
 
     def choose_image(dialog: AreaEditorDialog) -> int:
@@ -113,10 +115,13 @@ def test_empty_image_preview_opens_file_picker_from_config_editor(
 
     monkeypatch.setattr(AreaEditorDialog, "exec", choose_image)
     try:
-        editor.user_detail_card.edit_area_btn.click()
+        button = editor.user_detail_card.adapters[("selected_area",)].action_button
+        assert button is not None
+        button.click()
 
-        assert editor.user_detail_card.template_source_edit.text() == str(selected_image)
-        assert editor.user_detail_card.file_id_edit.text() == "selected"
+        assert editor.user_detail_card.value(("_template_source",)) == str(selected_image)
+        assert ("template", "file_id") not in editor.user_detail_card.adapters
+        assert editor.user_detail_card.value(("template", "alias")) == selected_image.stem
     finally:
         editor.close()
         editor.deleteLater()
@@ -128,10 +133,12 @@ def test_main_window_loads_saved_geometry_only_once(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    monkeypatch.setattr(editor_module, "CONFIG_FILE", tmp_path / "config.json")
+    monkeypatch.setattr(editor_module, "GLOBAL_CONFIG_FILE", tmp_path / "global.json")
+    monkeypatch.setattr(editor_module, "USERS_CONFIG_FILE", tmp_path / "users.json")
     monkeypatch.setattr(editor_module, "TEMPLATES_DIR", tmp_path / "templates")
     window = MainWindow(
         QIcon(),
+        latest_log_sequence=lambda: 0,
         on_start=lambda: None,
         on_stop=lambda: None,
         on_save=lambda: None,
@@ -153,6 +160,7 @@ def test_main_window_loads_saved_geometry_only_once(
 
         assert load_count == 1
     finally:
+        window.config_editor.finish_pending_save()
         window.allow_exit()
         window.close()
         window.deleteLater()
@@ -166,10 +174,10 @@ def test_runtime_reports_failed_painter_as_error(
     async def failed_painter(_on_user_failed: Any = None) -> bool:
         return False
 
-    monkeypatch.setattr(wplace_module, "run_painter", failed_painter)
+    monkeypatch.setattr(runtime_module, "run_painter", failed_painter)
     runtime = TaskRuntime()
     states: list[str] = []
-    runtime.signals.state_changed.connect(states.append)
+    runtime.state_changed.connect(states.append)
 
     assert runtime.start()
     runtime.join(timeout=5)
@@ -187,12 +195,12 @@ def test_runtime_emits_user_failure_without_error_state(
         on_user_failed("failed-user")
         return True
 
-    monkeypatch.setattr(wplace_module, "run_painter", partially_failed_painter)
+    monkeypatch.setattr(runtime_module, "run_painter", partially_failed_painter)
     runtime = TaskRuntime()
     states: list[str] = []
     failed_users: list[str] = []
-    runtime.signals.state_changed.connect(states.append)
-    runtime.signals.user_failed.connect(failed_users.append)
+    runtime.state_changed.connect(states.append)
+    runtime.user_failed.connect(failed_users.append)
 
     assert runtime.start()
     runtime.join(timeout=5)
@@ -202,25 +210,52 @@ def test_runtime_emits_user_failure_without_error_state(
     assert states == ["running", "stopped"]
 
 
-def test_visible_user_failure_shows_warning(qt_app: QApplication) -> None:
-    window = QWidget()
-    window.show()
-    controller: Any = object.__new__(Controller)
-    controller.window = window
+def test_runtime_stop_reserves_run_until_gui_completion(qt_app: QApplication, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def wait_for_stop(_on_user_failed: Any) -> None:
+        await anyio.sleep_forever()
 
-    try:
-        Controller._handle_user_failure(controller, "failed-user")
-        qt_app.processEvents()
+    monkeypatch.setattr(runtime_module, "run_painter", wait_for_stop)
+    runtime = TaskRuntime()
+    states: list[str] = []
+    runtime.state_changed.connect(states.append)
+    assert runtime.start()
+    runtime.stop()
+    runtime.stop()
+    runtime.join(timeout=5)
+    assert runtime.is_running
+    assert not runtime.start()
+    qt_app.processEvents()
+    assert states == ["running", "stopping", "stopped"]
+    assert not runtime.is_running
 
-        info_bars = window.findChildren(controller_module.InfoBar)
-        assert len(info_bars) == 1
-        actual = "".join(info_bars[0].contentLabel.text().split())
-        expected = "".join(tr("controller.runtime.user_failed", identifier="failed-user").split())
-        assert actual == expected
-    finally:
-        window.close()
-        window.deleteLater()
+
+def test_runtime_retry_and_restart_from_completion(qt_app: QApplication, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def complete(_on_user_failed: Any) -> bool:
+        return True
+
+    def reject_start(_thread: threading.Thread) -> None:
+        raise RuntimeError("Cannot start thread")
+
+    monkeypatch.setattr(runtime_module, "run_painter", complete)
+    runtime = TaskRuntime()
+    states: list[str] = []
+
+    def observe(state: str) -> None:
+        states.append(state)
+        if state == "stopped" and states.count("stopped") == 1:
+            runtime.start()
+
+    runtime.state_changed.connect(observe)
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", reject_start)
+        assert not runtime.start()
+    assert not runtime.is_running
+    assert runtime.start()
+    for _ in range(2):
+        runtime.join(timeout=5)
         qt_app.processEvents()
+    assert states == ["error", "running", "stopped", "running", "stopped"]
+    assert not runtime.is_running
 
 
 def test_tray_actions_follow_runtime_state(qt_app: QApplication) -> None:
@@ -240,127 +275,3 @@ def test_tray_actions_follow_runtime_state(qt_app: QApplication) -> None:
     finally:
         tray.deleteLater()
         qt_app.processEvents()
-
-
-def test_update_is_blocked_while_runtime_is_running(qt_app: QApplication) -> None:
-    class UpdaterStub:
-        state = "ready"
-
-    class RuntimeStub:
-        is_running = True
-
-    window = QWidget()
-    window.show()
-    controller: Any = object.__new__(Controller)
-    controller.updater = UpdaterStub()
-    controller.runtime = RuntimeStub()
-    controller.window = window
-    controller._install_update = lambda: pytest.fail("Update installation must not start while painting")
-
-    try:
-        Controller.handle_update_action(controller)
-        qt_app.processEvents()
-
-        info_bars = window.findChildren(controller_module.InfoBar)
-        assert len(info_bars) == 1
-        assert info_bars[0].contentLabel.text() == tr("controller.update_blocked.content")
-    finally:
-        window.close()
-        window.deleteLater()
-        qt_app.processEvents()
-
-
-def test_update_helper_waits_for_unsaved_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:
-    class UpdaterStub:
-        state = "ready"
-
-        def __init__(self) -> None:
-            self.install_calls = 0
-            self.emit_calls = 0
-
-        def install(self) -> None:
-            self.install_calls += 1
-
-        def emit_current_state(self) -> None:
-            self.emit_calls += 1
-
-    updater = UpdaterStub()
-    controller: Any = object.__new__(Controller)
-    controller.updater = updater
-    controller._update_exit_preapproved = False
-    monkeypatch.setattr(controller, "_confirm_unsaved_changes", lambda: False)
-
-    Controller._install_update(controller)
-
-    assert updater.install_calls == 0
-    assert updater.emit_calls == 1
-    assert not controller._update_exit_preapproved
-
-
-def test_update_restart_reuses_completed_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:
-    events: list[str] = []
-    confirmation_count = 0
-    controller: Any = object.__new__(Controller)
-
-    def confirm_unsaved_changes() -> bool:
-        nonlocal confirmation_count
-        confirmation_count += 1
-        return True
-
-    class UpdaterStub:
-        state = "ready"
-
-        def install(self) -> None:
-            self.state = "applying"
-            events.append("install")
-            Controller.exit_app(controller)
-
-    class RuntimeStub:
-        def stop(self) -> None:
-            events.append("stop")
-
-    class WindowStub:
-        def allow_exit(self) -> None:
-            events.append("allow_exit")
-
-    class ApplicationStub:
-        def quit(self) -> None:
-            events.append("quit")
-
-    controller.updater = UpdaterStub()
-    controller.runtime = RuntimeStub()
-    controller.window = WindowStub()
-    controller.app = ApplicationStub()
-    controller._update_exit_preapproved = False
-    monkeypatch.setattr(controller, "_confirm_unsaved_changes", confirm_unsaved_changes)
-
-    Controller._install_update(controller)
-
-    assert confirmation_count == 1
-    assert events == ["install", "stop", "allow_exit", "quit"]
-    assert not controller._update_exit_preapproved
-
-
-def test_tray_hint_honors_disabled_notifications(monkeypatch: pytest.MonkeyPatch) -> None:
-    class TrayStub:
-        def __init__(self) -> None:
-            self.messages: list[tuple[object, ...]] = []
-
-        def showMessage(self, *args: object) -> None:  # noqa: N802
-            self.messages.append(args)
-
-    tray = TrayStub()
-    controller: Any = object.__new__(Controller)
-    controller.tray = tray
-    controller._tray_available = True
-    controller._tray_hint_shown = False
-    monkeypatch.setattr(
-        controller_module.Config,
-        "load",
-        staticmethod(lambda: type("ConfigStub", (), {"disable_notifications": True})()),
-    )
-
-    Controller._show_tray_hint(controller)
-
-    assert tray.messages == []
-    assert not controller._tray_hint_shown

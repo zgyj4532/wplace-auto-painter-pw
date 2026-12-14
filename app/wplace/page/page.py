@@ -1,31 +1,31 @@
-import asyncio
 import contextlib
-import json
-import math
-import random
-from collections.abc import Sequence
-from itertools import pairwise
-from typing import TYPE_CHECKING, Any, Self
+lazy import asyncio
+lazy import itertools
+lazy import json
+lazy import math
+lazy import random
+lazy from collections.abc import AsyncGenerator, Sequence
+lazy from typing import Any, Self
 
-import anyio
+lazy import anyio
+lazy from playwright.async_api import ConsoleMessage, ElementHandle, Page, Response
 
-from app.browser import pw_timeout_error
-from app.const import assets
-from app.exception import ElementNotFound, PaintAccountBanned, PaintRequestBlocked, PaintRequestFailed, TokenExpired
-from app.log import escape_tag
-from app.utils import Highlight
+lazy from app.browser import pw_timeout_error
+lazy from app.const import assets
+lazy from app.exception import (
+    ElementNotFound,
+    PaintAccountBanned,
+    PaintRequestBlocked,
+    PaintRequestFailed,
+    TokenExpired,
+)
+lazy from app.log import escape_tag
+lazy from app.utils import Highlight
 
-from .context import UserContext
-from .panel import PaintPanel
+lazy from .context import UserContext
+lazy from .panel import PaintPanel
 
-if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
-
-    from playwright.async_api import ConsoleMessage, ElementHandle, Page, Response
-else:
-    ConsoleMessage = ElementHandle = Page = Response = Any
-
-PAINT_BTN_SELECTOR = ".disable-pinch-zoom > div.absolute .btn.btn-primary.btn-lg"
+PAINT_OPEN_SELECTOR = ".disable-pinch-zoom > div.absolute button:has(> .paint-button-content):not(.paint-panel *)"
 PAINT_REQUEST_URL = "https://backend.wplace.live/paint"
 
 # Map zoom level the injected script writes into `localStorage.location`. Passed
@@ -71,12 +71,9 @@ class WplacePage:
             await page.goto("https://wplace.live/", timeout=60_000, wait_until="domcontentloaded")
 
             try:
-                await page.wait_for_selector(PAINT_BTN_SELECTOR, timeout=10_000, state="visible")
-                await page.wait_for_selector(self.submit_bridge_selector, timeout=10_000, state="attached")
+                await page.wait_for_selector(PAINT_OPEN_SELECTOR, timeout=10_000, state="visible")
             except pw_timeout_error() as e:
-                raise ElementNotFound(
-                    "Required paint button or submit bridge not found, is the injected script broken?"
-                ) from e
+                raise ElementNotFound("Required paint opener not found, is the injected script broken?") from e
 
             self.page = page
             try:
@@ -213,20 +210,23 @@ class WplacePage:
         if not self._submit_succeeded:
             raise PaintRequestFailed("Paint submit did not report success")
 
-    async def find_paint_button(self) -> ElementHandle:
-        paint_btn = await self.page.query_selector(PAINT_BTN_SELECTOR)
+    async def find_paint_open_button(self) -> ElementHandle:
+        try:
+            paint_btn = await self.page.wait_for_selector(PAINT_OPEN_SELECTOR, timeout=10_000, state="visible")
+        except pw_timeout_error() as e:
+            raise ElementNotFound("No visible paint opener found on the page") from e
         if paint_btn is None:
-            raise ElementNotFound("No paint button found on the page")
+            raise ElementNotFound("No visible paint opener found on the page")
         return paint_btn
 
     async def find_and_close_modal(self) -> None:
         if modal := await self.page.query_selector(".modal[open]"):
             self.log.info("Found modal dialog")
-            for el in await modal.query_selector_all("button.btn"):
-                if await el.text_content() == "Close":
-                    await el.click()
-                    self.log.info("Closed modal dialog")
-                    return
+            close_btn = await modal.query_selector('button[aria-label="Close"]')
+            if close_btn is not None:
+                await close_btn.click()
+                self.log.info("Closed modal dialog")
+                return
             self.log.warning("No Close button found in modal dialog")
 
     @contextlib.asynccontextmanager
@@ -274,43 +274,51 @@ class WplacePage:
         await self.page.mouse.up(button="left")
         await self.page.mouse.move(start_x, start_y, steps=random.randint(3, 7))
         await anyio.sleep(random.uniform(0.02, 0.08))
-        await self.page.mouse.down(button="left")
-        await anyio.sleep(random.uniform(0.02, 0.07))
+        try:
+            await self.page.mouse.down(button="left")
+            await anyio.sleep(random.uniform(0.02, 0.07))
 
-        arc_amplitude = random.uniform(0.6, 2.8)
-        if distance > 120:
-            arc_amplitude += random.uniform(0.4, 1.6)
-        if random.random() < 0.45:
-            arc_amplitude *= -1
+            arc_amplitude = random.uniform(0.6, 2.8)
+            if distance > 120:
+                arc_amplitude += random.uniform(0.4, 1.6)
+            if random.random() < 0.45:
+                arc_amplitude *= -1
 
-        steps = max(8, min(40, int(distance / random.uniform(16.0, 24.0))))
-        for idx in range(1, steps + 1):
-            progress = idx / steps
-            # Ease-in/out to avoid perfectly constant velocity.
-            eased = 0.5 - 0.5 * math.cos(progress * math.pi)
-            curve = math.sin(progress * math.pi) * arc_amplitude
-            jitter_scale = 1 - abs(0.5 - progress) * 1.8
-            jitter_x = random.uniform(-0.6, 0.6) * max(0.0, jitter_scale)
-            jitter_y = random.uniform(-0.6, 0.6) * max(0.0, jitter_scale)
+            steps = max(8, min(40, int(distance / random.uniform(16.0, 24.0))))
+            for idx in range(1, steps + 1):
+                progress = idx / steps
+                # Ease-in/out to avoid perfectly constant velocity.
+                eased = 0.5 - 0.5 * math.cos(progress * math.pi)
+                curve = math.sin(progress * math.pi) * arc_amplitude
+                jitter_scale = 1 - abs(0.5 - progress) * 1.8
+                jitter_x = random.uniform(-0.6, 0.6) * max(0.0, jitter_scale)
+                jitter_y = random.uniform(-0.6, 0.6) * max(0.0, jitter_scale)
 
-            point_x = start_x + vec_x * eased + normal_x * curve + jitter_x
-            point_y = start_y + vec_y * eased + normal_y * curve + jitter_y
-            await self.page.mouse.move(point_x, point_y)
+                point_x = start_x + vec_x * eased + normal_x * curve + jitter_x
+                point_y = start_y + vec_y * eased + normal_y * curve + jitter_y
+                await self.page.mouse.move(point_x, point_y)
 
-            if idx < steps and random.random() < 0.12:
-                await anyio.sleep(random.uniform(0.004, 0.018))
+                if idx < steps and random.random() < 0.12:
+                    await anyio.sleep(random.uniform(0.004, 0.018))
 
-        if random.random() < 0.35:
-            await self.page.mouse.move(
-                target_x + random.uniform(-1.0, 1.0),
-                target_y + random.uniform(-1.0, 1.0),
-                steps=random.randint(2, 4),
+            if random.random() < 0.35:
+                await self.page.mouse.move(
+                    target_x + random.uniform(-1.0, 1.0),
+                    target_y + random.uniform(-1.0, 1.0),
+                    steps=random.randint(2, 4),
+                )
+                await anyio.sleep(random.uniform(0.01, 0.04))
+            await self.page.mouse.move(target_x, target_y, steps=random.randint(2, 4))
+
+            # MapLibre samples rendered movement over 160 ms. Flush pending frames
+            # before holding still so releasing the button cannot start a fling.
+            await self.page.evaluate(
+                "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
             )
-            await anyio.sleep(random.uniform(0.01, 0.04))
-        await self.page.mouse.move(target_x, target_y, steps=random.randint(2, 4))
-
-        await anyio.sleep(random.uniform(0.03, 0.11))
-        await self.page.mouse.up(button="left")
+            await anyio.sleep(random.uniform(0.2, 0.25))
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.page.mouse.up(button="left")
         await anyio.sleep(random.uniform(0.05, 0.16))
 
     async def move_by_pixel(self, dx: int, dy: int, max_step: int = 30) -> None:
@@ -344,7 +352,7 @@ class WplacePage:
         """Queue a continuous pixel stroke by holding Space while moving the pointer."""
         if not offsets:
             raise ValueError("offsets cannot be empty")
-        for previous, current in pairwise(offsets):
+        for previous, current in itertools.pairwise(offsets):
             if max(abs(current[0] - previous[0]), abs(current[1] - previous[1])) > 1:
                 raise ValueError("space drag offsets must be adjacent")
 

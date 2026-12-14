@@ -1,0 +1,329 @@
+import os
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import override
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, Qt, QTimer
+from PySide6.QtGui import QIcon, QImage
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QMessageBox
+from qfluentwidgets import InfoBar
+
+import app.config as config_module
+import app.gui.config.editor as editor_module
+from app.config import GlobalConfig, UsersConfig
+from app.gui.config.editor import ConfigEditorWidget
+from app.gui.config.persistence import SaveResult
+from app.gui.controller import Controller
+from app.gui.logging import LogBridge
+from app.gui.runtime import TaskRuntime
+from app.gui.state import GUIState
+from app.gui.update.controller import GuiUpdateController
+from app.gui.update.scheduler import AutoUpdateScheduler
+from app.i18n import lang, tr
+from app.log import logger
+
+
+class LocalUpdater(GuiUpdateController):
+    def __init__(self) -> None:
+        super().__init__()
+        self._state = "idle"
+        self.checks: list[bool] = []
+
+    @override
+    def check(self, *, notify_errors: bool) -> None:
+        self.checks.append(notify_errors)
+
+    @override
+    def install(self) -> None:
+        self._set_state("applying")
+        self.restart_requested.emit()
+
+
+@pytest.fixture
+def app() -> QApplication:
+    instance = QApplication.instance() or QApplication([])
+    assert isinstance(instance, QApplication)
+    return instance
+
+
+@pytest.fixture
+def exits() -> list[str]:
+    return []
+
+
+@pytest.fixture
+def updater() -> LocalUpdater:
+    return LocalUpdater()
+
+
+@pytest.fixture
+def controller(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exits: list[str], updater: LocalUpdater
+) -> Iterator[Controller]:
+    monkeypatch.setattr(GlobalConfig, "_cache", None)
+    monkeypatch.setattr(UsersConfig, "_cache", None)
+    for module in (config_module, editor_module):
+        monkeypatch.setattr(module, "USERS_CONFIG_FILE", tmp_path / "users.json")
+    monkeypatch.setattr(config_module, "USERS_SCHEMA_FILE", tmp_path / ".users.schema.json")
+    monkeypatch.setattr(config_module, "GLOBAL_CONFIG_FILE", tmp_path / "config.json")
+    monkeypatch.setattr(config_module, "GLOBAL_SCHEMA_FILE", tmp_path / ".config.schema.json")
+    monkeypatch.setattr(editor_module, "GLOBAL_CONFIG_FILE", tmp_path / "config.json")
+    monkeypatch.setattr(editor_module, "TEMPLATES_DIR", tmp_path / "templates")
+    controller = Controller(
+        gui_state=GUIState(),
+        icon=QIcon(),
+        bridge=LogBridge(),
+        runtime=TaskRuntime(),
+        updater=updater,
+        scheduler=AutoUpdateScheduler(updater, initial_delay_ms=0),
+        tray_available=True,
+        on_exit=exits.append,
+    )
+    monkeypatch.setattr(controller.tray, "show", lambda: None)
+    monkeypatch.setattr(controller.runtime, "start", lambda: pytest.fail("Unexpected painter start"))
+    try:
+        controller.start()
+        controller.window.config_editor.finish_pending_save()
+        controller.window.config_editor.add_user_btn.click()
+        app.processEvents()
+        yield controller
+    finally:
+        controller.close()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+def _save_result(editor: ConfigEditorWidget, trigger: Callable[[], None]) -> SaveResult:
+    results: list[SaveResult] = []
+    loop = QEventLoop()
+    timer = QTimer(loop)
+    timer.setSingleShot(True)
+    timer.timeout.connect(loop.quit)
+
+    def completed(result: SaveResult) -> None:
+        results.append(result)
+        loop.quit()
+
+    editor.save_finished.connect(completed)
+    try:
+        trigger()
+        if not results:
+            timer.start(5000)
+            loop.exec()
+        assert results, "No save result"
+        (result,) = results
+        return result
+    finally:
+        timer.stop()
+        editor.save_finished.disconnect(completed)
+
+
+def _dialog() -> QMessageBox:
+    dialog = QApplication.activeModalWidget()
+    assert isinstance(dialog, QMessageBox)
+    return dialog
+
+
+def _configure(editor: ConfigEditorWidget, tmp_path: Path) -> None:
+    image = QImage(2, 2, QImage.Format.Format_ARGB32)
+    image.fill(Qt.GlobalColor.red)
+    source = tmp_path / "source.png"
+    assert image.save(str(source))
+    editor.user_detail_card.set_value(("credentials", "token"), "test-token")
+    editor.user_detail_card.set_value(("template", "coords"), "0,0,0,0")
+    editor.user_detail_card.set_value(("_template_source",), str(source))
+
+
+def test_only_saved_preferences_change_auto_checks(
+    controller: Controller, updater: LocalUpdater, tmp_path: Path, app: QApplication
+) -> None:
+    editor = controller.window.config_editor
+    _configure(editor, tmp_path)
+    save = controller.window._tool_rows[0].save_btn.click
+    assert updater.checks == [False]
+    editor.select_globals()
+    editor.global_form.set_value(("check_update",), False)
+    assert _save_result(editor, save).success
+    assert not GlobalConfig.load().check_update
+
+    editor.global_form.set_value(("check_update",), True)
+    editor.select_user(editor.session.users[0].key)
+    editor.user_detail_card.set_value(("credentials", "token"), "")
+    assert not _save_result(editor, save).success
+    app.processEvents()
+    assert not GlobalConfig.load().check_update
+    assert updater.checks == [False]
+
+    editor.user_detail_card.set_value(("credentials", "token"), "test-token")
+    assert _save_result(editor, save).success
+    app.processEvents()
+    assert GlobalConfig.load().check_update
+    assert updater.checks == [False, False]
+
+
+def test_corrupt_config_disables_checks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "config.json"
+    path.write_text("{", encoding="utf-8")
+    monkeypatch.setattr(config_module, "GLOBAL_CONFIG_FILE", path)
+    monkeypatch.setattr(GlobalConfig, "_cache", None)
+    assert not Controller._auto_update_check_enabled()
+
+
+@pytest.mark.parametrize(("source", "language"), [("window", "zh_CN"), ("tray", "en_US")])
+def test_exit_prompt_cancel_save_failure_and_discard(
+    controller: Controller, exits: list[str], source: str, language: str, app: QApplication
+) -> None:
+    editor = controller.window.config_editor
+    editor.select_globals()
+    editor.global_form.set_value(("proxy",), "http://localhost:8080")
+    trigger = (
+        controller.window._tool_rows[0].exit_btn.click
+        if source == "window"
+        else controller.tray.contextMenu().actions()[-1].trigger
+    )
+    previous = lang.get_language()
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(message.record["message"]), diagnose=False)
+    try:
+        lang.set_language(language)
+        trigger()
+        dialog = _dialog()
+        trigger()
+        assert _dialog() is dialog
+        assert dialog.defaultButton() is dialog.button(QMessageBox.StandardButton.Save)
+        for button in (
+            QMessageBox.StandardButton.Save,
+            QMessageBox.StandardButton.Discard,
+            QMessageBox.StandardButton.Cancel,
+        ):
+            assert dialog.button(button).text() == tr(f"config.unsaved.{button.name.lower()}")
+        QTest.keyClick(dialog, Qt.Key.Key_Escape)
+        app.processEvents()
+        assert QApplication.activeModalWidget() is None
+        assert not exits
+
+        trigger()
+        result = _save_result(editor, _dialog().button(QMessageBox.StandardButton.Save).click)
+        assert not result.success
+        assert editor.has_unsaved_changes()
+        assert not exits
+
+        trigger()
+        _dialog().button(QMessageBox.StandardButton.Discard).click()
+        assert exits == [source]
+        assert any(f"GUI exit accepted; source={source}" in text for text in messages)
+        assert any(f"GUI exit blocked by unsaved configuration; source={source}" in text for text in messages)
+    finally:
+        logger.remove(sink)
+        lang.set_language(previous)
+
+
+def test_start_failure_focuses_invalid_field(controller: Controller, tmp_path: Path, app: QApplication) -> None:
+    editor = controller.window.config_editor
+    _configure(editor, tmp_path)
+    editor.user_detail_card.set_value(("credentials", "token"), "")
+    editor.select_globals()
+    result = _save_result(editor, controller.window._tool_rows[0].start_btn.click)
+    app.processEvents()
+    assert not result.success
+    assert QApplication.focusWidget() is editor.user_detail_card.adapters[("credentials", "token")].control
+
+
+def test_successful_save_and_inline_update_restart(
+    controller: Controller, tmp_path: Path, updater: LocalUpdater, exits: list[str]
+) -> None:
+    editor = controller.window.config_editor
+    _configure(editor, tmp_path)
+    updater._set_state("ready")
+    controller.updates.handle_update_action()
+    assert not exits
+    result = _save_result(editor, _dialog().button(QMessageBox.StandardButton.Save).click)
+    assert result.success
+    assert exits == ["update_restart"]
+    assert QApplication.activeModalWidget() is None
+
+
+def test_failure_notifications_follow_visibility_and_preferences(
+    controller: Controller, app: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller.runtime.user_failed.emit("failed-user")
+    app.processEvents()
+    (bar,) = controller.window.findChildren(InfoBar)
+    assert "failed-user" in bar.contentLabel.text()
+    messages: list[str] = []
+    monkeypatch.setattr(controller.tray, "showMessage", lambda _title, text, *_args: messages.append(text))
+    config = GlobalConfig.model_construct(disable_notifications=True)
+    monkeypatch.setattr(GlobalConfig, "_cache", config)
+    controller.window.close()
+    controller.runtime.user_failed.emit("hidden-user")
+    assert not messages
+    config.disable_notifications = False
+    controller.runtime.user_failed.emit("hidden-user")
+    assert messages == [tr("controller.runtime.user_failed", identifier="hidden-user")]
+
+
+@pytest.mark.parametrize("terminal", ["stopped", "error"])
+def test_runtime_account_lock_preserves_drafts(controller: Controller, tmp_path: Path, terminal: str) -> None:
+    from app.schemas import WplaceCredentials
+
+    editor = controller.window.config_editor
+    _configure(editor, tmp_path)
+    assert _save_result(editor, editor.save_users_button.click).success
+    card = editor.user_detail_card
+    controller.runtime.state_changed.emit("running")
+    editor.reload_users_button.click()
+    editor.finish_pending_save()
+    editor.select_globals()
+    editor.select_user(editor.session.users[0].key)
+    assert not editor.add_user_btn.isEnabled()
+    assert not editor.remove_user_btn.isEnabled()
+    assert editor.global_form.isEnabled()
+    assert editor.save_users_button.isEnabled()
+    for path in (("identifier",), ("credentials", "token"), ("credentials", "cf_clearance")):
+        control = card.adapters[path].control
+        before = card.value(path)
+        QTest.keyClicks(control, "blocked")
+        assert card.value(path) == before
+    controller.runtime.state_changed.emit("stopping")
+    assert not editor.add_user_btn.isEnabled()
+    assert not editor.remove_user_btn.isEnabled()
+    user = UsersConfig.load().users[0]
+    updated = WplaceCredentials.model_validate({"token": "new-value", "cf_clearance": "new-cookie"})
+    assert UsersConfig.update_credentials(user.identifier, updated, expected=user.credentials)
+    card.set_value(("template", "alias"), "next-run")
+    controller.runtime.state_changed.emit(terminal)
+    assert editor.add_user_btn.isEnabled()
+    assert editor.remove_user_btn.isEnabled()
+    assert card.value(("credentials", "token")) == "new-value"
+    assert card.value(("credentials", "cf_clearance")) == "new-cookie"
+    assert card.value(("template", "alias")) == "next-run"
+    assert editor.session.has_users_changes()
+    card.set_value(("template", "alias"), user.template.alias or "")
+    assert not editor.session.has_users_changes()
+    QTest.keyClicks(card.adapters[("identifier",)].control, "x")
+    assert editor.session.has_users_changes()
+
+
+def test_stop_with_save_result_in_flight(controller: Controller, tmp_path: Path) -> None:
+    from app.schemas import WplaceCredentials
+
+    editor = controller.window.config_editor
+    _configure(editor, tmp_path)
+    assert _save_result(editor, editor.save_users_button.click).success
+    controller.runtime.state_changed.emit("running")
+    editor.user_detail_card.set_value(("template", "alias"), "next-run")
+    editor.save_users_button.click()
+    worker = editor._thread
+    assert worker is not None
+    assert worker.wait(5000)
+    user = UsersConfig.load().users[0]
+    updated = WplaceCredentials.model_validate({"token": "after-save"})
+    assert UsersConfig.update_credentials(user.identifier, updated, expected=user.credentials)
+    controller.runtime.state_changed.emit("stopped")
+    editor.finish_pending_save()
+    assert editor.user_detail_card.value(("credentials", "token")) == "after-save"
+    assert not editor.has_unsaved_changes()

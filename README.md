@@ -4,8 +4,9 @@
 >
 > This project is not affiliated with [WPlace.live](https://wplace.live/), and its use may violate the site's rules. The developers are not responsible for any account penalties. Use at your own risk.
 
-[![python](https://img.shields.io/badge/python-3.14+-blue?logo=python&logoColor=edb641)](https://www.python.org/)
+[![python](https://img.shields.io/badge/python-3.15+-blue?logo=python&logoColor=edb641)](https://www.python.org/)
 [![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
+[![CodeFactor](https://www.codefactor.io/repository/github/wyf7685/wplace-auto-painter-pw/badge)](https://www.codefactor.io/repository/github/wyf7685/wplace-auto-painter-pw)
 ![works on my machine](https://img.shields.io/badge/works%20on-my%20machine-green)
 
 Paint on wplace with playwright
@@ -15,6 +16,16 @@ Paint on wplace with playwright
 Download the release archive for your platform from [GitHub Releases](https://github.com/wyf7685/wplace-auto-painter-pw/releases) and extract the entire archive. The application uses a PyInstaller `onedir` layout, so copying only the main executable is not supported.
 
 When migrating from the legacy single-file build, extract the new release into the directory containing the old executable. Release archives do not contain `data/` or `logs/`, so existing configuration, templates, and Playwright browser data are preserved. After this one-time manual migration, future releases can be checked, downloaded, and installed from the Update card on the GUI About page.
+
+## Update Requirements
+
+**If you use v0.2.x, install and run v0.3.x before upgrading to v0.4.0 or later.** All v0.2.x releases can update directly to v0.3.x. If the updater no longer offers v0.3.x, download a v0.3.x archive from [GitHub Releases](https://github.com/wyf7685/wplace-auto-painter-pw/releases) and install it manually.
+
+1. Before upgrading from v0.2.x, close the app and back up `data/config.json` and `data/templates/` outside the installation directory. Keep the backup private because the configuration contains account credentials. For a manual update, extract the entire archive into the existing installation directory.
+2. Launch v0.3.x. It splits `data/config.json` into `data/global.json` and `data/users.json` and copies legacy templates to UUID filenames. It keeps the original files for rollback. Later edits do not sync back to `config.json`.
+3. Check each user's template preview. If a template is missing, select the image again and save the user settings. Complete migration before moving beyond v0.3.x.
+
+Starting with v0.3.0, the packaged app offers one compatible update at a time. After each restart, check **About → Update** again until you reach the latest version.
 
 ## Paint Input Modes
 
@@ -33,7 +44,7 @@ Repeated pixels in retracing paths are used only for pointer movement. Charge ac
 Before setting up this project, ensure you have the following installed:
 
 - **uv** - A fast Python package installer. See [`astral-sh/uv`](https://github.com/astral-sh/uv)
-- **Python 3.14+** - Download from [python.org](https://www.python.org/downloads/) or using `uv`: `uv python install 3.14`
+- **Python 3.15+** - Download from [python.org](https://www.python.org/downloads/) or using `uv`: `uv python install 3.15`
 
 1. Clone the repository:
 
@@ -57,7 +68,7 @@ uv run main.py
 
 ## Local Packaging
 
-Build the standalone updater before building the main application. Do not set `BUILD_CI=true` for local builds: `build.spec` and `updater.spec` isolate the build from DLLs that may be introduced through the local `PATH`.
+The build command runs checks, then uses `build.spec` to build the standalone updater before the main application.
 
 ```bash
 uv run poe build

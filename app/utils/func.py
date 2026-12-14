@@ -1,23 +1,29 @@
-import base64
-import datetime as dt
-import functools
 import inspect
-import subprocess
-import sys
-import threading
-import time
-import types
-from collections.abc import Callable, Coroutine
 from json import JSONEncoder
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, Self, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, Self, TypedDict, cast, overload
+lazy import base64
+lazy import datetime as dt
+lazy import functools
+lazy import subprocess
+lazy import sys
+lazy import threading
+lazy import time
+lazy import types
+lazy from collections.abc import Callable, Coroutine, Generator
 
-import anyio
-from pydantic import BaseModel, SecretStr
-from tzlocal import get_localzone
+from pydantic import BaseModel, Field, SecretStr, field_validator
+lazy import anyio
 
 from app.log import escape_tag, logger
 
 type AsyncCallable[**P, R] = Callable[P, Coroutine[None, None, R]]
+
+
+def copy_params[**P, R](
+    source: Callable[P, object],
+    target: Callable[..., R],
+) -> Callable[P, R]:
+    return cast("Callable[P, R]", functools.update_wrapper(target, source))
 
 
 class _SubprocessOptions(TypedDict):
@@ -188,32 +194,40 @@ def with_semaphore[T: Callable](initial_value: int) -> Callable[[T], T]:
 
 
 class _TokenPayload(BaseModel):
-    userId: int  # noqa: N815
-    sessionId: str  # noqa: N815
+    user_id: int = Field(alias="userId")
+    session_id: str = Field(alias="sessionId")
     iss: str
     exp: int
     iat: int
 
+    @field_validator("exp", "iat")
+    @classmethod
+    def validate_timestamp(cls, value: int) -> int:
+        try:
+            dt.datetime.fromtimestamp(value, dt.UTC)
+        except (OverflowError, OSError, ValueError) as error:
+            raise ValueError("timestamp must be representable as a UTC datetime") from error
+        return value
+
     @property
     def expires_at(self) -> dt.datetime:
-        return dt.datetime.fromtimestamp(self.exp, dt.UTC).astimezone(get_localzone()).replace(tzinfo=None)
+        return dt.datetime.fromtimestamp(self.exp, dt.UTC)
 
 
 def is_token_expired(token: str, ahead_secs: int = 60) -> bool:
-    parts = token.split(".")
-    if len(parts) != 3:
-        return True
-
-    payload = parts[1]
-    if rem := len(payload) % 4:
-        payload += "=" * (4 - rem)
-
     try:
+        parts = token.split(".")
+        if len(parts) != 3:
+            return True
+
+        payload = parts[1]
+        if rem := len(payload) % 4:
+            payload += "=" * (4 - rem)
+
         payload = _TokenPayload.model_validate_json(base64.urlsafe_b64decode(payload).decode())
+        return (payload.expires_at - dt.datetime.now(dt.UTC)).total_seconds() < ahead_secs
     except Exception:
         return True
-
-    return (payload.expires_at - dt.datetime.now()).total_seconds() < ahead_secs
 
 
 class SecretStrEncoder(JSONEncoder):
@@ -224,6 +238,7 @@ class SecretStrEncoder(JSONEncoder):
 
 
 type _ValidLogLevel = Literal["TRACE", "DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR", "CRITICAL"]
+type _ExceptionOpt = BaseException | bool | None
 _valid_log_levels: set[_ValidLogLevel] = {
     "TRACE",
     "DEBUG",
@@ -233,20 +248,36 @@ _valid_log_levels: set[_ValidLogLevel] = {
     "ERROR",
     "CRITICAL",
 }
+_valid_option_keys: set[str] = {param for param in inspect.signature(logger.opt).parameters if param != "self"}
 
 
 class LoggerWrapper:
     def __init__(self, logger_name: str) -> None:
         self.logger_name = escape_tag(logger_name)
+        self.logger = logger
+        self._opt: dict[str, Any] = {}
+
+    def _opt_impl(self, **options: Any) -> LoggerWrapper:
+        opt = self._opt | {k: v for k, v in options.items() if k in _valid_option_keys}
+        new_wrapper = LoggerWrapper(self.logger_name)
+        new_wrapper._opt = opt
+        return new_wrapper
+
+    opt = copy_params(logger.opt, _opt_impl)
 
     def log(
         self,
         level: _ValidLogLevel,
         message: str,
-        exception: Exception | bool | None = None,
+        exception: _ExceptionOpt = None,
         depth: int = 1,
     ) -> None:
-        logger.opt(colors=True, exception=exception, depth=depth).log(level, f"<lm>{self.logger_name}</lm> | {message}")
+        opt: dict[str, Any] = self._opt | {
+            "colors": True,
+            "exception": exception,
+            "depth": self._opt.get("depth", 0) + depth,
+        }
+        self.logger.opt(**opt).log(level, f"<lm>{self.logger_name}</lm> | {message}")
 
     def exception(self, message: str, /) -> None:
         self.log("ERROR", message, exception=True, depth=2)
@@ -255,21 +286,21 @@ class LoggerWrapper:
 
     if TYPE_CHECKING:
 
-        def trace(self, message: str, /, exception: Exception | bool | None = None) -> None: ...
-        def debug(self, message: str, /, exception: Exception | bool | None = None) -> None: ...
-        def info(self, message: str, /, exception: Exception | bool | None = None) -> None: ...
-        def success(self, message: str, /, exception: Exception | bool | None = None) -> None: ...
-        def warning(self, message: str, /, exception: Exception | bool | None = None) -> None: ...
-        def error(self, message: str, /, exception: Exception | bool | None = None) -> None: ...
-        def critical(self, message: str, /, exception: Exception | bool | None = None) -> None: ...
+        def trace(self, message: str, /, exception: _ExceptionOpt = None) -> None: ...
+        def debug(self, message: str, /, exception: _ExceptionOpt = None) -> None: ...
+        def info(self, message: str, /, exception: _ExceptionOpt = None) -> None: ...
+        def success(self, message: str, /, exception: _ExceptionOpt = None) -> None: ...
+        def warning(self, message: str, /, exception: _ExceptionOpt = None) -> None: ...
+        def error(self, message: str, /, exception: _ExceptionOpt = None) -> None: ...
+        def critical(self, message: str, /, exception: _ExceptionOpt = None) -> None: ...
     else:
 
-        def __getattr__(self, item: str) -> Callable[[str, Exception | None], None]:
+        def __getattr__(self, item: str) -> Callable[[str, _ExceptionOpt], None]:
             level = item.upper()
             if level not in _valid_log_levels:
                 raise AttributeError(f"Invalid log level: {item}")
 
-            def method(message: str, exception: Exception | None = None) -> None:
+            def method(message: str, exception: _ExceptionOpt = None) -> None:
                 self.log(level, message, exception=exception, depth=2)
 
             setattr(self, item, method)
@@ -278,3 +309,22 @@ class LoggerWrapper:
 
 def logger_wrapper(logger_name: str, /) -> LoggerWrapper:
     return LoggerWrapper(logger_name)
+
+
+@overload
+def flatten_exception_group[T: BaseException](exc: BaseExceptionGroup[T]) -> Generator[T]: ...
+@overload
+def flatten_exception_group[T: BaseException](exc: BaseExceptionGroup[T] | T) -> Generator[T]: ...
+
+
+def flatten_exception_group[T: BaseException](
+    exc: BaseExceptionGroup[T] | T,
+) -> Generator[T]:
+    if not isinstance(exc, BaseExceptionGroup):
+        yield exc
+        return
+
+    if TYPE_CHECKING:
+        exc = cast("BaseExceptionGroup[T]", exc)
+    for child in exc.exceptions:
+        yield from flatten_exception_group(child)

@@ -1,9 +1,10 @@
-from collections.abc import Callable
+lazy from collections.abc import Callable
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont, QFontDatabase, QIcon
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
-from qfluentwidgets import (
+from qfluentwidgets import SmoothScrollArea
+lazy from PySide6.QtCore import Qt
+lazy from PySide6.QtGui import QFont, QFontDatabase, QIcon
+lazy from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+lazy from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     ElevatedCardWidget,
@@ -11,23 +12,34 @@ from qfluentwidgets import (
     HyperlinkCard,
     PrimaryPushSettingCard,
     ProgressBar,
+    PushButton,
     SettingCard,
     SettingCardGroup,
-    SmoothScrollArea,
     StrongBodyLabel,
-    TextBrowser,
     TitleLabel,
 )
 
-from app.const import APP_NAME, REPOSITORY_RELEASES_URL, REPOSITORY_URL
-from app.i18n import tr
-from app.version import get_commit_hash, get_version_display
+lazy from app.const import APP_NAME, REPOSITORY_RELEASES_URL, REPOSITORY_URL
+lazy from app.i18n import tr
+lazy from app.version import get_commit_hash, get_version_display
+
+lazy from .release_notes import StyledMarkdownBrowser
+lazy from .update import UPDATE_BUTTON_ACTION_MAP, UpdateSnapshot, download_percent, is_intermediate
 
 
 class AboutPage(SmoothScrollArea):
-    def __init__(self, icon: QIcon, on_update: Callable[[], None], parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        icon: QIcon,
+        on_update: Callable[[], None],
+        parent: QWidget | None = None,
+        *,
+        on_show_release_notes: Callable[[bool], None] | None = None,
+    ) -> None:
         super().__init__(parent)
         self._on_update = on_update
+        self._on_show_release_notes = on_show_release_notes
+        self._download_content: tuple[str, str, str] | None = None
         self.setObjectName("AboutPage")
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -78,6 +90,15 @@ class AboutPage(SmoothScrollArea):
         text_layout.addStretch()
 
         layout.addLayout(text_layout, stretch=1)
+
+        self.current_release_notes_button = PushButton(
+            FluentIcon.DOCUMENT,
+            tr("update.release_notes.view_current"),
+            card,
+        )
+        self.current_release_notes_button.hide()
+        self.current_release_notes_button.clicked.connect(lambda: self._request_release_notes(installed=True))
+        layout.addWidget(self.current_release_notes_button, alignment=Qt.AlignmentFlag.AlignVCenter)
         return card
 
     def _build_application_group(self) -> SettingCardGroup:
@@ -93,6 +114,7 @@ class AboutPage(SmoothScrollArea):
                 commit_hash,
                 group,
             )
+            commit_card.linkButton.setIcon(FluentIcon.LINK)
             commit_card.contentLabel.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             commit_card.contentLabel.setToolTip(commit_hash)
             commit_card.contentLabel.setFont(self._fixed_font())
@@ -112,6 +134,7 @@ class AboutPage(SmoothScrollArea):
             tr("about.repository.description"),
             group,
         )
+        repository_card.linkButton.setIcon(FluentIcon.LINK)
         self.update_card = PrimaryPushSettingCard(
             tr("update.action.check"),
             FluentIcon.UPDATE,
@@ -133,6 +156,7 @@ class AboutPage(SmoothScrollArea):
             tr("about.releases.description"),
             group,
         )
+        releases_card.linkButton.setIcon(FluentIcon.LINK)
         license_card = SettingCard(
             FluentIcon.CERTIFICATE,
             tr("about.license"),
@@ -149,54 +173,73 @@ class AboutPage(SmoothScrollArea):
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
 
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(12)
         self.release_notes_title = StrongBodyLabel("", card)
-        layout.addWidget(self.release_notes_title)
+        header_row.addWidget(self.release_notes_title, stretch=1)
 
-        self.release_notes_browser = TextBrowser(card)
-        self.release_notes_browser.setOpenExternalLinks(True)
+        self.expand_release_notes_button = PushButton(
+            FluentIcon.DOCUMENT,
+            tr("update.release_notes.expand"),
+            card,
+        )
+        self.expand_release_notes_button.setVisible(self._on_show_release_notes is not None)
+        self.expand_release_notes_button.clicked.connect(lambda: self._request_release_notes(installed=False))
+        header_row.addWidget(self.expand_release_notes_button)
+        layout.addLayout(header_row)
+
+        self.release_notes_browser = StyledMarkdownBrowser(card)
         self.release_notes_browser.setMinimumHeight(180)
-        self.release_notes_browser.setMaximumHeight(360)
+        self.release_notes_browser.setMaximumHeight(440)
         layout.addWidget(self.release_notes_browser)
 
         self.release_notes_card = card
         card.hide()
         return card
 
+    def _request_release_notes(self, *, installed: bool) -> None:
+        if self._on_show_release_notes is not None:
+            self._on_show_release_notes(installed)
+
+    def set_current_release_notes_available(self, available: bool) -> None:
+        self.current_release_notes_button.setVisible(available and self._on_show_release_notes is not None)
+
     def _set_release_notes(self, state: str, version: str, release_notes: str) -> None:
         if not version or state not in {"available", "downloading", "ready", "applying"}:
             self.release_notes_card.hide()
-            self.release_notes_browser.clear()
+            self.release_notes_browser.clear_markdown()
             return
 
         self.release_notes_title.setText(tr("update.release_notes.title", version=version))
-        self.release_notes_browser.setMarkdown(release_notes.strip() or tr("update.release_notes.empty"))
+        self.release_notes_browser.set_markdown(
+            release_notes,
+            empty_placeholder=tr("update.release_notes.empty"),
+        )
         self.release_notes_card.show()
 
-    def set_update_state(self, state: str, version: str = "", release_notes: str = "") -> None:
-        button_key = {
-            "idle": "update.action.check",
-            "unsupported": "update.action.open_releases",
-            "checking": "update.action.checking",
-            "current": "update.action.check_again",
-            "available": "update.action.download",
-            "downloading": "update.action.downloading",
-            "ready": "update.action.restart",
-            "applying": "update.action.applying",
-            "error": "update.action.retry",
-        }.get(state, "update.action.check")
+    def set_update_state(self, snapshot: UpdateSnapshot) -> None:
+        state, version, latest_version = snapshot.state, snapshot.version, snapshot.latest_version
+        button_key = f"update.action.{UPDATE_BUTTON_ACTION_MAP.get(state, 'check')}"
         content_key = f"update.state.{state}"
+        intermediate = is_intermediate(version, latest_version)
+        if intermediate and state in {"available", "downloading", "ready", "applying"}:
+            content_key = f"update.intermediate.{state}"
         self.update_card.button.setText(tr(button_key, version=version))
-        self.update_card.contentLabel.setText(tr(content_key, version=version, percent=0))
+        self.update_card.contentLabel.setText(tr(content_key, version=version, latest=latest_version, percent=0))
         is_downloading = state == "downloading"
+        self._download_content = (content_key, version, latest_version) if is_downloading else None
         self.update_progress_bar.setVisible(is_downloading)
         if is_downloading:
             self.update_progress_bar.setValue(0)
         self.update_card.button.setEnabled(state not in {"checking", "downloading", "applying"})
-        self._set_release_notes(state, version, release_notes)
+        self._set_release_notes(state, version, snapshot.release_notes)
 
     def set_update_progress(self, downloaded: int, total: int) -> None:
-        percent = min(100, round(downloaded * 100 / total)) if total > 0 else 0
-        self.update_card.button.setText(tr("update.action.downloading"))
-        self.update_card.contentLabel.setText(tr("update.state.downloading", percent=percent))
+        if self._download_content is None:
+            return
+        key, version, latest = self._download_content
+        percent = download_percent(downloaded, total)
+        self.update_card.contentLabel.setText(tr(key, version=version, latest=latest, percent=percent))
         self.update_progress_bar.show()
         self.update_progress_bar.setValue(percent)

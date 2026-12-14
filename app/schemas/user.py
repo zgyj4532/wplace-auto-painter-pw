@@ -1,12 +1,11 @@
-from typing import TYPE_CHECKING, Literal
+lazy from typing import Annotated, Literal
 
-from bot7685_ext.wplace.consts import COLORS_ID, ColorName
-from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, Field, SecretStr, ValidationInfo, field_validator
+lazy from bot7685_ext.wplace.consts import ALL_COLORS, COLORS_ID, ColorName
+lazy from playwright._impl._api_structures import SetCookieParam
 
-from .template import TemplateConfig
-
-if TYPE_CHECKING:
-    from playwright._impl._api_structures import SetCookieParam
+from .fields import FieldKind, FieldMetadata
+lazy from .template import TemplateConfig
 
 
 def _construct_pw_cookie(name: str, value: str) -> SetCookieParam:
@@ -22,10 +21,19 @@ def _construct_pw_cookie(name: str, value: str) -> SetCookieParam:
 
 
 class WplaceCredentials(BaseModel):
-    token: SecretStr = Field(description="WPlace cookie 'j' value")
-    cf_clearance: SecretStr | None = Field(
+    token: Annotated[SecretStr, FieldMetadata(FieldKind.MULTILINE, draft_default="")] = Field(
+        description="WPlace cookie 'j' value"
+    )
+    cf_clearance: Annotated[SecretStr | None, FieldKind.MULTILINE] = Field(
         default=None, description="WPlace cookie 'cf_clearance' value, could be null if not needed"
     )
+
+    @field_validator("token")
+    @classmethod
+    def validate_token(cls, value: SecretStr) -> SecretStr:
+        if not value.get_secret_value().strip():
+            raise ValueError("token cannot be empty")
+        return value
 
     def to_pw_cookies(self) -> list[SetCookieParam]:
         cookies: list[SetCookieParam] = [_construct_pw_cookie("j", self.token.get_secret_value())]
@@ -36,29 +44,35 @@ class WplaceCredentials(BaseModel):
 
 class PurchaseMaxChargeConfig(BaseModel):
     type: Literal["max_charges"]
-    target_max: int | None = None
-    retain_droplets: int = 0
+    target_max: int | None = Field(default=None, ge=0)
+    retain_droplets: int = Field(default=0, ge=0)
 
 
 class PurchaseChargeConfig(BaseModel):
     type: Literal["charges"]
-    retain_droplets: int = 0
+    retain_droplets: int = Field(default=0, ge=0)
+
+
+type PurchaseConfig = PurchaseMaxChargeConfig | PurchaseChargeConfig
 
 
 class UserConfig(BaseModel):
-    identifier: str = Field(description="User identifier, for logging purposes")
+    identifier: Annotated[str, FieldMetadata(draft_default="user-1")] = Field(
+        description="User identifier, for logging purposes"
+    )
     credentials: WplaceCredentials = Field(description="Wplace authentication credentials")
     template: TemplateConfig = Field(description="Template configuration")
-    preferred_colors: list[ColorName] = Field(
+    preferred_colors: Annotated[list[ColorName], FieldMetadata(FieldKind.COLORS, choices=tuple(ALL_COLORS))] = Field(
         default_factory=list,
         description="List of preferred color names to use when painting, in order of preference",
     )
-    selected_area: tuple[int, int, int, int] | None = Field(
+    selected_area: Annotated[tuple[int, int, int, int] | None, FieldKind.AREA] = Field(
         default=None,
         description="Optional selected area on the template image as (x, y, w, h)",
     )
-    auto_purchase: PurchaseMaxChargeConfig | PurchaseChargeConfig | None = Field(
+    auto_purchase: Annotated[PurchaseConfig | None, FieldKind.PURCHASE] = Field(
         default=None,
+        discriminator="type",
         description="Optional automatic charge purchasing configuration",
     )
     paint_input_mode: Literal["click", "space_drag", "space_drag_retrace"] = Field(
@@ -67,10 +81,12 @@ class UserConfig(BaseModel):
     )
     min_paint_charges: int = Field(
         default=30,
+        gt=0,
         description="Minimum number of charges required to start painting",
     )
     max_paint_charges: int | None = Field(
         default=None,
+        gt=0,
         description="Maximum number of charges to use for single paint loop, null means no limit",
     )
 
@@ -94,16 +110,13 @@ class UserConfig(BaseModel):
             raise ValueError("selected_area width/height must be > 0")
         return value
 
-    @model_validator(mode="after")
-    def validate_charges(self) -> UserConfig:
-        if self.min_paint_charges <= 0:
-            raise ValueError("min_paint_charges must be > 0")
-        if self.max_paint_charges is not None:
-            if self.max_paint_charges <= 0:
-                raise ValueError("max_paint_charges must be > 0")
-            if self.max_paint_charges < self.min_paint_charges:
-                raise ValueError("max_paint_charges must be >= min_paint_charges")
-        return self
+    @field_validator("max_paint_charges")
+    @classmethod
+    def validate_max_charges(cls, value: int | None, info: ValidationInfo) -> int | None:
+        minimum = info.data.get("min_paint_charges")
+        if value is not None and minimum is not None and value < minimum:
+            raise ValueError("max_paint_charges must be >= min_paint_charges")
+        return value
 
     def preferred_colors_rank(self) -> list[int]:
         ranks = [len(COLORS_ID)] * (len(COLORS_ID) + 1)

@@ -1,4 +1,7 @@
 import asyncio
+import math
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from itertools import pairwise
 from types import SimpleNamespace
 from typing import Any, cast
@@ -7,40 +10,11 @@ import anyio
 import pytest
 
 import app.wplace.paint as paint_module
-from app.exception import PaintFinished, TokenExpired
+from app.exception import PaintFinished, ResolveTemporarilyUnavailable, RetryableError, TokenExpired
 from app.wplace.page import WplacePage
 from app.wplace.paint_input.common import Pixel
 from app.wplace.paint_input.space_drag_retrace import plan_space_drag_strokes
-
-
-def _bresenham(start: tuple[int, int], end: tuple[int, int]) -> set[tuple[int, int]]:
-    x, y = start
-    target_x, target_y = end
-    dx = abs(target_x - x)
-    dy = abs(target_y - y)
-    step_x = 1 if x < target_x else -1
-    step_y = 1 if y < target_y else -1
-    error = dx - dy
-    points: set[tuple[int, int]] = set()
-
-    while True:
-        points.add((x, y))
-        if (x, y) == (target_x, target_y):
-            return points
-        twice_error = 2 * error
-        if twice_error > -dy:
-            error -= dy
-            x += step_x
-        if twice_error < dx:
-            error += dx
-            y += step_y
-
-
-def _expanded_stroke(stroke: list[Pixel]) -> set[tuple[int, int]]:
-    points = {(stroke[0].x, stroke[0].y)}
-    for previous, current in pairwise(stroke):
-        points.update(_bresenham((previous.x, previous.y), (current.x, current.y)))
-    return points
+lazy from app.wplace.page import page as page_module
 
 
 def test_space_drag_strokes_do_not_bridge_untargeted_pixels() -> None:
@@ -54,21 +28,27 @@ def test_space_drag_strokes_do_not_bridge_untargeted_pixels() -> None:
 
     strokes = plan_space_drag_strokes(pixels)
 
-    assert strokes == [pixels[:2], pixels[2:4], pixels[4:]]
-    targets = {(pixel.x, pixel.y) for pixel in pixels}
-    assert set().union(*(_expanded_stroke(stroke) for stroke in strokes)) == targets
+    assert {(pixel.x, pixel.y, pixel.color) for stroke in strokes for pixel in stroke} == {
+        (pixel.x, pixel.y, pixel.color) for pixel in pixels
+    }
+    for stroke in strokes:
+        assert len({pixel.color for pixel in stroke}) == 1
+        assert all(max(abs(a.x - b.x), abs(a.y - b.y)) <= 1 for a, b in pairwise(stroke))
 
 
 def test_space_drag_strokes_stay_within_anchor_radius() -> None:
-    pixels = [Pixel(x, 0, 1) for x in range(5)]
+    pixels = [Pixel(x, x, 1) for x in range(6)]
 
-    assert plan_space_drag_strokes(pixels, max_radius=2) == [pixels[:3], pixels[3:]]
+    strokes = plan_space_drag_strokes(pixels, max_radius=2)
+
+    assert {(p.x, p.y) for stroke in strokes for p in stroke} == {(p.x, p.y) for p in pixels}
+    assert max(max(abs(p.x - stroke[0].x), abs(p.y - stroke[0].y)) for stroke in strokes for p in stroke) == 2
 
 
 def test_setup_paint_distinguishes_completion_from_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     user = cast("Any", SimpleNamespace(identifier="test-user"))
     monkeypatch.setattr(
-        paint_module.Config,
+        paint_module.UsersConfig,
         "load",
         staticmethod(lambda: SimpleNamespace(users=[user])),
     )
@@ -88,7 +68,7 @@ def test_setup_paint_reports_failure_without_stopping_other_users(monkeypatch: p
     failed_user = cast("Any", SimpleNamespace(identifier="failed-user"))
     healthy_user = cast("Any", SimpleNamespace(identifier="healthy-user"))
     monkeypatch.setattr(
-        paint_module.Config,
+        paint_module.UsersConfig,
         "load",
         staticmethod(lambda: SimpleNamespace(users=[failed_user, healthy_user])),
     )
@@ -136,6 +116,111 @@ def test_setup_paint_reports_failure_without_stopping_other_users(monkeypatch: p
             task_group.cancel_scope.cancel()
 
     anyio.run(exercise)
+
+
+@pytest.mark.parametrize(
+    ("deadlines", "mixed_error", "expected_wait"),
+    [((160, 220), False, 120), ((99,), False, 1), ((220,), True, 120)],
+)
+def test_painter_preserves_retry_deadline_in_exception_groups(
+    monkeypatch: pytest.MonkeyPatch, deadlines: tuple[float, ...], mixed_error: bool, expected_wait: float
+) -> None:
+    painter = paint_module.Painter(cast("Any", SimpleNamespace(identifier="test-user")))
+    errors: list[Exception] = [
+        RetryableError("temporary dependency failure", retry_at=deadline) for deadline in deadlines
+    ]
+    if mixed_error:
+        errors.append(RuntimeError("another concurrent failure"))
+
+    async def run_once() -> float:
+        raise ExceptionGroup("recoverable failures", [ExceptionGroup("nested failures", errors)])
+
+    monkeypatch.setattr(painter, "_run_once", run_once)
+    monkeypatch.setattr(paint_module, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr(paint_module.random, "uniform", lambda _low, _high: 1.0)
+
+    assert anyio.run(painter._run_once_with_catch) == expected_wait
+
+
+@pytest.mark.parametrize(
+    ("other_error", "propagates"),
+    [
+        (RetryableError("temporary failure", retry_at=220), False),
+        (
+            ExceptionGroup(
+                "mixed failures", [RetryableError("temporary failure", retry_at=220), RuntimeError("error")]
+            ),
+            False,
+        ),
+        (TokenExpired("expired token"), True),
+    ],
+)
+def test_painter_preserves_completion_in_exception_groups(
+    monkeypatch: pytest.MonkeyPatch, other_error: Exception, propagates: bool
+) -> None:
+    painter = paint_module.Painter(cast("Any", SimpleNamespace(identifier="test-user")))
+
+    async def run_once() -> float:
+        raise ExceptionGroup(
+            "concurrent failures", [ExceptionGroup("finished", [PaintFinished("complete")]), other_error]
+        )
+
+    monkeypatch.setattr(painter, "_run_once", run_once)
+    monkeypatch.setattr(paint_module, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr(paint_module.random, "uniform", lambda _low, _high: 1.0)
+
+    if propagates:
+        with pytest.raises(ExceptionGroup) as exc_info:
+            anyio.run(painter._run_once_with_catch)
+        assert exc_info.value.subgroup(type(other_error)) is not None
+    else:
+        assert anyio.run(painter._run_once_with_catch) is None
+
+
+def test_setup_paint_retries_shared_resolver_block_without_failing_users(monkeypatch: pytest.MonkeyPatch) -> None:
+    users = [SimpleNamespace(identifier="first-user"), SimpleNamespace(identifier="second-user")]
+    attempts: dict[str, int] = {}
+    active_contexts: set[str] = set()
+    waits: list[float] = []
+    failed_users: list[str] = []
+    monkeypatch.setattr(paint_module.UsersConfig, "load", lambda: SimpleNamespace(users=users))
+    monkeypatch.setattr(paint_module, "time", SimpleNamespace(monotonic=lambda: 100.0))
+
+    @asynccontextmanager
+    async def context(user: Any) -> AsyncGenerator[Any]:
+        active_contexts.add(user.identifier)
+        try:
+            yield SimpleNamespace()
+        finally:
+            active_contexts.remove(user.identifier)
+
+    async def run_once(painter: paint_module.Painter) -> float:
+        identifier = painter.user.identifier
+        assert identifier in active_contexts
+        attempts[identifier] = attempts.get(identifier, 0) + 1
+        if attempts[identifier] == 1:
+            raise ResolveTemporarilyUnavailable("chunks/limited.js", status=429, retry_at=220)
+        raise PaintFinished("complete")
+
+    async def sleep(delay: float) -> None:
+        if delay != 30:
+            assert not active_contexts
+            waits.append(delay)
+        await anyio.lowlevel.checkpoint()
+
+    monkeypatch.setattr(paint_module.UserContext, "create", context)
+    monkeypatch.setattr(paint_module.Painter, "_run_once", run_once)
+    monkeypatch.setattr(paint_module.anyio, "sleep", sleep)
+
+    async def run() -> None:
+        with anyio.fail_after(5):
+            assert await paint_module.setup_paint(failed_users.append)
+
+    anyio.run(run)
+
+    assert failed_users == []
+    assert attempts == {"first-user": 2, "second-user": 2}
+    assert waits == [120, 120]
 
 
 class FakeMouse:
@@ -201,34 +286,125 @@ def _wplace_page(
     return page
 
 
+class InertialMouse(FakeMouse):
+    """Model MapLibre's rendered pan sampling without browser or network state."""
+
+    def __init__(self, events: list[tuple[object, ...]], render_delay: float) -> None:
+        super().__init__(events)
+        self.render_delay = render_delay
+        self.time = 0.0
+        self.position = (0.0, 0.0)
+        self.pressed = False
+        self.displacement = [0.0, 0.0]
+        self.pending: list[tuple[float, float, float]] = []
+        self.samples: list[tuple[float, float, float]] = []
+
+    async def sleep(self, delay: float) -> None:
+        self.time += delay
+        while self.pending and self.pending[0][0] <= self.time:
+            sample = self.pending.pop(0)
+            self.displacement[0] += sample[1]
+            self.displacement[1] += sample[2]
+            self.samples.append(sample)
+
+    async def render(self, _expression: str) -> None:
+        await self.sleep(self.render_delay + 1 / 60)
+
+    async def move(self, x: float, y: float, *, steps: int = 1) -> None:
+        await super().move(x, y, steps=steps)
+        await self.sleep(1 / 60)
+        dx, dy = x - self.position[0], y - self.position[1]
+        if self.pressed and (dx or dy):
+            self.pending.append((self.time + self.render_delay, dx, dy))
+        self.position = (x, y)
+
+    async def down(self, *, button: str) -> None:
+        await super().down(button=button)
+        self.pressed = True
+        self.samples.clear()
+
+    async def up(self, *, button: str) -> None:
+        await super().up(button=button)
+        if not self.pressed:
+            return
+        # A release renders any remaining input before computing pan inertia.
+        await self.sleep(max(0.0, self.pending[-1][0] - self.time) if self.pending else 0.0)
+        samples = [sample for sample in self.samples if self.time - sample[0] <= 0.160]
+        if len(samples) >= 2:
+            dx = sum(sample[1] for sample in samples)
+            dy = sum(sample[2] for sample in samples)
+            distance = math.hypot(dx, dy)
+            if distance:
+                duration = samples[-1][0] - samples[0][0]
+                speed = min(distance * 0.3 / duration, 1400)
+                amount = speed * speed / (2 * 2500 * 0.3)
+                self.displacement[0] += dx * amount / distance
+                self.displacement[1] += dy * amount / distance
+        self.pressed = False
+
+
+@pytest.mark.parametrize("offset", [(1, 0), (0, -1), (67, -43)])
+@pytest.mark.parametrize("render_delay", [0.0, 0.12])
+@pytest.mark.parametrize("upper_bound", [False, True])
 @pytest.mark.parametrize("overshoot", [False, True])
-def test_map_drag_preserves_requested_displacement(monkeypatch: pytest.MonkeyPatch, overshoot: bool) -> None:
-    from app.wplace.page import page as page_module
-
-    async def no_sleep(delay: float) -> None:
-        pass
-
-    monkeypatch.setattr(page_module.anyio, "sleep", no_sleep)
-    monkeypatch.setattr(page_module.random, "uniform", lambda _low, high: high)
+def test_map_drag_preserves_requested_displacement(
+    monkeypatch: pytest.MonkeyPatch,
+    offset: tuple[int, int],
+    render_delay: float,
+    upper_bound: bool,
+    overshoot: bool,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    mouse = InertialMouse(events, render_delay)
+    page = _wplace_page(events)
+    page.page = cast(
+        "Any",
+        SimpleNamespace(mouse=mouse, evaluate=mouse.render, viewport_size={"width": 1280, "height": 720}),
+    )
+    monkeypatch.setattr(page_module.anyio, "sleep", mouse.sleep)
+    monkeypatch.setattr(page_module.random, "uniform", lambda low, high: high if upper_bound else low)
     monkeypatch.setattr(page_module.random, "randint", lambda low, _high: low)
     monkeypatch.setattr(page_module.random, "random", lambda: 0.0 if overshoot else 1.0)
+
+    asyncio.run(page.move_by_pixel(*offset))
+
+    assert mouse.displacement == pytest.approx([-offset[0] * 8.192, -offset[1] * 8.192])
+
+
+def test_map_drag_releases_button_after_movement_failure() -> None:
     events: list[tuple[object, ...]] = []
-    asyncio.run(_wplace_page(events).move_by_pixel(67, -43))
 
-    position = (0.0, 0.0)
-    start: tuple[float, float] | None = None
-    displacement = [0.0, 0.0]
-    for event in events:
-        if event[0] == "mouse_move":
-            position = (cast("float", event[1]), cast("float", event[2]))
-        elif event[0] == "mouse_down":
-            start = position
-        elif event[0] == "mouse_up" and start is not None:
-            displacement[0] += position[0] - start[0]
-            displacement[1] += position[1] - start[1]
-            start = None
+    with pytest.raises(RuntimeError, match="mouse move failed"):
+        asyncio.run(_wplace_page(events, fail_on_move=2)._move_by_pixel(1, 0))
 
-    assert displacement == pytest.approx([-67 * 8.192, 43 * 8.192])
+    assert events[-1] == ("mouse_up", "left")
+
+
+def test_map_drag_releases_button_when_cancelled_during_render(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple[object, ...]] = []
+    page = _wplace_page(events)
+
+    async def run() -> None:
+        render_started = anyio.Event()
+
+        async def block_render(_expression: str) -> None:
+            render_started.set()
+            await anyio.sleep_forever()
+
+        async def release_button(*, button: str) -> None:
+            await anyio.lowlevel.checkpoint()
+            events.append(("mouse_up", button))
+
+        monkeypatch.setattr(page.page, "evaluate", block_render, raising=False)
+        monkeypatch.setattr(page.page.mouse, "up", release_button)
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(page._move_by_pixel, 1, 0)
+            await render_started.wait()
+            task_group.cancel_scope.cancel()
+
+    anyio.run(run)
+
+    assert events[-1] == ("mouse_up", "left")
 
 
 def test_space_drag_uses_key_hold_around_mouse_movement() -> None:
@@ -236,11 +412,12 @@ def test_space_drag_uses_key_hold_around_mouse_movement() -> None:
 
     asyncio.run(_wplace_page(events).paint_space_drag([(0, 0), (1, 0)]))
 
-    assert events[0] == ("mouse_up", "left")
-    assert events[1][0:3] == ("mouse_move", 640.0, 360.0)
-    assert events[2] == ("key_down", "Space")
-    assert events[3][0:3] == ("mouse_move", 648.192, 360.0)
-    assert events[4] == ("key_up", "Space")
+    actions = [event[:3] for event in events]
+    start = actions.index(("mouse_move", 640.0, 360.0))
+    down = actions.index(("key_down", "Space"))
+    end = actions.index(("mouse_move", 648.192, 360.0))
+    up = actions.index(("key_up", "Space"))
+    assert actions.index(("mouse_up", "left")) < start < down < end < up
 
 
 def test_space_drag_releases_space_after_movement_failure() -> None:

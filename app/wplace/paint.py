@@ -1,25 +1,32 @@
 import contextlib
-import random
-import uuid
-from collections.abc import AsyncGenerator, Callable, Iterable
-from datetime import datetime, timedelta
+lazy import random
+lazy import time
+lazy import uuid
+lazy from collections.abc import AsyncGenerator, Callable, Iterable
+lazy from datetime import datetime, timedelta
 
 import anyio
-import httpx2
-from bot7685_ext.wplace import ColorEntry, group_adjacent
-from bot7685_ext.wplace.consts import ColorName
+lazy import httpx2
+lazy from bot7685_ext.wplace import ColorEntry, group_adjacent
+lazy from bot7685_ext.wplace.consts import ColorName
 
-from app.config import Config, UserConfig
-from app.exception import PaintFinished, PaintRequestFailed, ShouldQuit, TokenExpired
 from app.log import escape_tag, log_prefix_width, logger
-from app.schemas import TemplateConfig, WplaceUserInfo
-from app.utils import Highlight, draw_ansi, is_token_expired, logger_wrapper
-from app.wplace.page import CANVAS_ZOOM, UserContext, WplacePage
-from app.wplace.paint_input import PAINT_INPUT_HANDLERS
-from app.wplace.paint_input.common import Pixel
-from app.wplace.purchase import process_purchase
-from app.wplace.resolver import resolve_js
-from app.wplace.template import calc_template_diff
+lazy from app.config import UserConfig, UsersConfig
+lazy from app.exception import (
+    PaintFinished,
+    PaintRequestFailed,
+    RetryableError,
+    ShouldQuit,
+    TokenExpired,
+)
+lazy from app.schemas import TemplateConfig, WplaceUserInfo
+lazy from app.utils import Highlight, draw_ansi, flatten_exception_group, is_token_expired, logger_wrapper
+lazy from app.wplace.page import CANVAS_ZOOM, UserContext, WplacePage
+lazy from app.wplace.paint_input import PAINT_INPUT_HANDLERS
+lazy from app.wplace.paint_input.common import Pixel
+lazy from app.wplace.purchase import process_purchase
+lazy from app.wplace.resolver import resolve_js
+lazy from app.wplace.template import calc_template_diff
 
 logger = logger.opt(colors=True)
 
@@ -174,9 +181,10 @@ class Painter:
             script_data = [
                 uuid.uuid4().hex[:8],
                 [[*base.offset(x, y).as_dtuple(), color_id] for x, y, color_id in pixels],
-                resolved_js,
+                resolved_js.modules,
                 [*base.offset(*pixels[0][:2]).to_lat_lon()],
                 CANVAS_ZOOM,
+                resolved_js.patch_version,
             ]
 
             async with WplacePage.create(self.context, script_data) as page:
@@ -269,25 +277,42 @@ class Painter:
         return wait_secs
 
     async def _run_once_with_catch(self) -> float | None:
+        retry_at: float | None = None
+        finished = False
         try:
             wait_secs = await self._run_once()
-        except PaintFinished as error:
-            self.log.warning(f"{type(error).__name__}: {error}; exiting paint loop")
-            return None
-        except ShouldQuit:
+        except* PaintFinished as exc_group:
+            first_exc = next(flatten_exception_group(exc_group))
+            self.log.warning(f"{type(first_exc).__name__}: {first_exc}; exiting paint loop")
+            finished = True
+            wait_secs = None
+        except* ShouldQuit:
             raise
-        except PaintRequestFailed:
+        except* RetryableError as exc_group:
+            retry_at = max(exc.retry_at for exc in flatten_exception_group(exc_group))
+            wait_secs = max(1.0, retry_at - time.monotonic())
+            self.log.exception("Recoverable error occurred")
+            self.log.warning(f"Sleeping for <y>{wait_secs / 60:.2f}</> minutes before retrying...")
+        except* PaintRequestFailed:
             wait_secs = random.uniform(5, 10) * 60
             self.log.exception("Paint request failed")
-            self.log.info(f"Sleeping for <y>{wait_secs / 60:.2f}</> minutes before retrying...")
-        except httpx2.RequestError:
+            self.log.warning(f"Sleeping for <y>{wait_secs / 60:.2f}</> minutes before retrying...")
+        except* httpx2.RequestError:
             wait_secs = random.uniform(0.5, 1.5) * 60  # 0.5-1.5 minutes
             self.log.exception("Request error occurred")
-            self.log.info(f"Maybe network issue? Sleeping for <y>{wait_secs / 60:.2f}</> minutes before retrying...")
-        except Exception:
+            self.log.warning(f"Maybe network issue? Sleeping for <y>{wait_secs / 60:.2f}</> minutes before retrying...")
+        except* Exception:
             wait_secs = random.uniform(1, 3) * 60  # 1-3 minutes
             self.log.exception("An error occurred")
-            self.log.info(f"Sleeping for <y>{wait_secs / 60:.2f}</> minutes before retrying...")
+            self.log.warning(f"Sleeping for <y>{wait_secs / 60:.2f}</> minutes before retrying...")
+        if finished:
+            return None
+        # Other except* handlers must not shorten a server-requested wait.
+        if retry_at is not None and wait_secs is not None:
+            remaining = max(1.0, retry_at - time.monotonic())
+            if wait_secs < remaining:
+                wait_secs = remaining
+                self.log.warning(f"Keeping retry deadline: waiting <y>{wait_secs / 60:.2f}</> minutes...")
         return wait_secs
 
     async def run(self) -> None:
@@ -340,7 +365,7 @@ async def setup_paint(on_user_failed: Callable[[str], None] | None = None) -> bo
                 on_user_failed(user.identifier)
 
     async with anyio.create_task_group() as tg:
-        for index, user in enumerate(Config.load().users):
+        for index, user in enumerate(UsersConfig.load().users):
             if index:
                 await anyio.sleep(30)
             logger.info(f"Starting paint loop for user: <lm>{escape_tag(user.identifier)}</>")

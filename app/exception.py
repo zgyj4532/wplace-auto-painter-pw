@@ -1,21 +1,35 @@
+lazy from typing import Literal
+
+
 class AppException(Exception):
     """Base class for application-specific exceptions."""
+
+
+class RetryableError(AppException):
+    """A recoverable error with a monotonic deadline for the next attempt."""
+
+    def __init__(self, message: str, *, retry_at: float) -> None:
+        super().__init__(message)
+        self.retry_at = retry_at
 
 
 class ConfigError(AppException):
     """Exception raised for errors in the configuration."""
 
+    def __init__(self, message: str, *, section: Literal["global", "users"]) -> None:
+        super().__init__(message)
+        self.section = section
 
-class ConfigNotFound(FileNotFoundError, ConfigError):
-    """Exception raised when the configuration file is not found."""
 
-
-class ConfigParseFailed(AppException):
+class ConfigParseFailed(ConfigError):
     """Exception raised when parsing the configuration fails."""
 
 
-class UserConfigError(AppException):
+class UserConfigError(ConfigError):
     """Exception raised for errors in user configuration."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, section="users")
 
 
 class NoUsersConfigured(UserConfigError):
@@ -40,6 +54,16 @@ class BrowserNotAvailable(ShouldQuit):
 
 class ResolveFailed(ShouldQuit):
     """Exception raised when resolving JS functions fails."""
+
+
+class ResolveTemporarilyUnavailable(RetryableError):
+    """A shared resolver dependency is unavailable until a monotonic deadline."""
+
+    def __init__(self, resource: str, *, retry_at: float, status: int | None = None) -> None:
+        suffix = f" (HTTP {status})" if status is not None else ""
+        super().__init__(f"JS resolution temporarily unavailable: {resource}{suffix}", retry_at=retry_at)
+        self.resource = resource
+        self.status = status
 
 
 class TokenExpired(ShouldQuit):

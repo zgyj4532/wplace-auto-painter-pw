@@ -1,23 +1,32 @@
-import hashlib
-import json
-import os
-import shutil
-import stat
-import subprocess
-import tarfile
-import tempfile
-import uuid
-import zipfile
-from collections.abc import Callable
-from pathlib import Path, PurePosixPath
+lazy import hashlib
+lazy import json
+lazy import os
+lazy import shutil
+lazy import stat
+lazy import subprocess
+lazy import tarfile
+lazy import tempfile
+lazy import uuid
+lazy import zipfile
+lazy from collections.abc import Callable
+lazy from pathlib import Path, PurePosixPath
 
-from app.config import Config
-from app.const import APP_NAME, INSTALL_DIR, IS_FROZEN, PACKAGE_MANIFEST_FILE, UPDATES_DIR, assets
-from app.utils.func import subprocess_options
-from app.version import UNKNOWN_VERSION, get_build_info
+lazy from packaging.version import Version
 
-from .client import ReleaseClient
-from .model import PackageManifest, PreparedUpdate, UpdateError, UpdateInfo, expected_executable_name
+lazy from app.config import GlobalConfig, migration_complete
+lazy from app.const import APP_NAME, INSTALL_DIR, IS_FROZEN, PACKAGE_MANIFEST_FILE, UPDATES_DIR, assets
+lazy from app.utils import subprocess_options
+lazy from app.version import UNKNOWN_VERSION, get_build_info
+
+lazy from .client import ReleaseClient, validate_target
+lazy from .model import (
+    MigrationPendingError,
+    PackageManifest,
+    PreparedUpdate,
+    UpdateError,
+    UpdateInfo,
+    expected_executable_name,
+)
 
 type ProgressCallback = Callable[[int, int], None]
 CHUNK_SIZE = 1024 * 1024
@@ -27,7 +36,7 @@ MAX_EXPANSION_RATIO = 12
 
 def _proxy_from_config() -> str | None:
     try:
-        return Config.load().proxy
+        return GlobalConfig.load().proxy
     except Exception:
         return None
 
@@ -122,6 +131,10 @@ class UpdateService:
             raise UpdateError("Local build metadata is unavailable")
         return self._client.check(local)
 
+    def fetch_release_notes(self, version: str) -> tuple[str, str]:
+        tag = version if version.startswith("v") else f"v{version}"
+        return self._client.fetch_release_notes(tag)
+
     def prepare(self, info: UpdateInfo, progress: ProgressCallback) -> PreparedUpdate:
         if not IS_FROZEN:
             raise UpdateError("Self-update is only available in a packaged application")
@@ -188,6 +201,14 @@ class UpdateService:
     def launch_helper(self, prepared: PreparedUpdate) -> subprocess.Popen[bytes]:
         if not IS_FROZEN:
             raise UpdateError("Self-update is only available in a packaged application")
+        local = get_build_info()
+        if local is None or local.version == UNKNOWN_VERSION:
+            raise UpdateError("Local build metadata is unavailable")
+        target = prepared.info.manifest
+        validate_target(local, target)
+        # v0.3.x can repair incomplete migrations; later releases drop both importers.
+        if Version(target.version) >= Version("0.4.0") and not migration_complete():
+            raise MigrationPendingError("Configuration migration is incomplete")
         if not assets.update_helper.is_file():
             raise UpdateError(f"Update helper is missing: {assets.update_helper}")
 

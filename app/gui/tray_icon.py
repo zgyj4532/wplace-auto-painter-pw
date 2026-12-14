@@ -1,9 +1,12 @@
-from collections.abc import Callable
+lazy from collections.abc import Callable
 
 from PySide6.QtWidgets import QSystemTrayIcon
-from qfluentwidgets import Action, FluentIcon, SystemTrayMenu
+lazy from qfluentwidgets import Action, FluentIcon, SystemTrayMenu
 
-from app.i18n import tr
+lazy from app.i18n import tr
+lazy from app.log import logger
+
+lazy from .runtime import RuntimeState, can_stop, runtime_active
 
 
 class AppTrayIcon(QSystemTrayIcon):
@@ -33,15 +36,20 @@ class AppTrayIcon(QSystemTrayIcon):
 
         menu.addSeparator()
         exit_action = Action(FluentIcon.POWER_BUTTON, tr("tray.exit"))
-        exit_action.triggered.connect(on_exit)
+
+        def exit_triggered() -> None:
+            logger.info("User triggered tray exit action")
+            on_exit()
+
+        exit_action.triggered.connect(exit_triggered)
         menu.addAction(exit_action)
         self.setContextMenu(menu)
         self.set_runtime_state("stopped")
         self.activated.connect(self._on_activated)
 
-    def set_runtime_state(self, state: str) -> None:
-        self.start_action.setEnabled(state not in {"running", "stopping"})
-        self.stop_action.setEnabled(state == "running")
+    def set_runtime_state(self, state: RuntimeState) -> None:
+        self.start_action.setEnabled(not runtime_active(state))
+        self.stop_action.setEnabled(can_stop(state))
 
     def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:

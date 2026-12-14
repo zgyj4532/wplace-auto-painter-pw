@@ -1,12 +1,12 @@
-from collections.abc import Callable
+lazy from collections.abc import Callable
 
-import anyio
+lazy from app.browser import create_playwright_context
+lazy from app.config import ensure_config_ready
+lazy from app.exception import AppException
+lazy from app.log import logger
+lazy from app.version import get_app_version
 
-from app.browser import shutdown_idle_playwright_loop, shutdown_playwright
-from app.config import ensure_config_ready
-from app.exception import AppException
-from app.log import logger
-from app.version import get_app_version
+lazy from .paint import setup_paint
 
 
 async def run_painter(on_user_failed: Callable[[str], None] | None = None) -> bool:
@@ -14,17 +14,10 @@ async def run_painter(on_user_failed: Callable[[str], None] | None = None) -> bo
 
     ensure_config_ready()
 
-    from .paint import setup_paint
-
     failed = False
     try:
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(shutdown_idle_playwright_loop)
-
-            try:
-                failed = not await setup_paint(on_user_failed)
-            finally:
-                tg.cancel_scope.cancel()
+        async with create_playwright_context():
+            failed = not await setup_paint(on_user_failed)
 
     except* KeyboardInterrupt:
         logger.info("Received keyboard interrupt, shutting down...")
@@ -35,8 +28,6 @@ async def run_painter(on_user_failed: Callable[[str], None] | None = None) -> bo
         failed = True
         logger.exception("Unexpected error occurred")
     finally:
-        with anyio.CancelScope(shield=True):
-            await shutdown_playwright()
         logger.info("Painter stopped")
 
     return not failed

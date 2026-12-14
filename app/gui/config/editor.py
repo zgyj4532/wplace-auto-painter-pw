@@ -1,191 +1,365 @@
-import json
-import shutil
-from copy import deepcopy
-from dataclasses import dataclass
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, override
 
-from pydantic import ValidationError
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QHBoxLayout, QMessageBox, QSplitter, QVBoxLayout, QWidget
-from qfluentwidgets import (
-    BodyLabel,
-    CheckBox,
-    ComboBox,
-    ElevatedCardWidget,
-    InfoBar,
-    InfoBarPosition,
-    LineEdit,
-    ListWidget,
-    PrimaryPushButton,
-    PushButton,
-    StrongBodyLabel,
-    SubtitleLabel,
-)
+from PySide6.QtCore import Qt, QThread, Signal, Slot
+from PySide6.QtGui import QCloseEvent
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QMessageBox, QSplitter, QStackedWidget, QVBoxLayout, QWidget
+from qfluentwidgets import BodyLabel, InfoBar, InfoBarPosition, ListWidget, PrimaryPushButton, PushButton, SubtitleLabel
 
-from app.config import Config, export_config_schema
-from app.const import CONFIG_FILE, TEMPLATES_DIR
+from app.config import UsersConfig, read_global_document, read_users_document
+from app.const import GLOBAL_CONFIG_FILE, TEMPLATES_DIR, USERS_CONFIG_FILE
 from app.i18n import lang, tr
 from app.log import logger
-from app.schemas import WplacePixelCoords
+from app.schemas.fields import FieldPath, RawValue
 
-from .constants import BROWSER_TYPES, LANGUAGE_CODES, LOG_LEVELS
+from .fields import GLOBAL_FIELD_GROUPS
+from .form import ConfigForm
+from .help_hint import HelpHintButton
+from .persistence import SaveIntent, SaveRequest, SaveResult, save_session
+from .session import ConfigEditSession
 from .user_detail_card import UserDetailCard
-from .user_draft import default_user, normalize_user
+from .validation import ValidationIssue, duplicate_identifier_issues
 
-ConfigField = Literal[
-    "identifier",
-    "token",
-    "template_file_id",
-    "template_coords",
-    "template_source",
-    "selected_area",
-    "preferred_colors",
-    "min_paint_charges",
-    "max_paint_charges",
-    "auto_purchase",
-]
+type _Section = Literal["global", "users"]
+_SECTIONS: tuple[_Section, ...] = ("global", "users")
 
 
-@dataclass(frozen=True, slots=True)
-class ConfigSaveResult:
-    error: str | None = None
-    user_index: int | None = None
-    field: ConfigField | None = None
-
-    @property
-    def success(self) -> bool:
-        return self.error is None
+def _unchanged_purchase_issue(issue: ValidationIssue, previous: RawValue, value: RawValue) -> bool:
+    if not isinstance(previous, dict) or not isinstance(value, dict) or len(issue.path) != 2:
+        return False
+    child = issue.path[1]
+    mode = value.get("type")
+    active = mode == "max_charges" or (mode == "charges" and child == "retain_droplets")
+    return active and previous.get(child) == value.get(child)
 
 
-class _ConfigFieldError(ValueError):
-    def __init__(self, message: str, *, user_index: int, field: ConfigField) -> None:
-        super().__init__(message)
-        self.user_index = user_index
-        self.field = field
+class _LoadThread(QThread):
+    def __init__(self, parent: ConfigEditorWidget, sections: tuple[_Section, ...], *, startup: bool) -> None:
+        super().__init__(parent)
+        self.global_file = parent.global_file
+        self.users_file = parent.users_file
+        self.sections = sections
+        self.templates_dir = parent.templates_dir
+        self.startup = startup
+        self.documents: dict[_Section, dict[str, RawValue]] = {}
+
+    @override
+    def run(self) -> None:
+        for section in self.sections:
+            try:
+                if section == "global":
+                    loaded = read_global_document(self.global_file)
+                else:
+                    loaded = read_users_document(self.users_file, self.templates_dir, startup=self.startup)
+                    users = loaded.setdefault("users", [])
+                    if not isinstance(users, list) or any(not isinstance(user, dict) for user in users):
+                        raise ValueError("Configuration users must be an array of objects")
+                self.documents[section] = loaded
+            except Exception:
+                logger.exception("Failed to read GUI configuration; section={}", section)
+
+
+class _SaveThread(QThread):
+    def __init__(self, parent: ConfigEditorWidget, request: SaveRequest) -> None:
+        super().__init__(parent)
+        self.snapshot = parent.session.snapshot(request.check)
+        self.request = request
+        self.global_file = parent.global_file
+        self.users_file = parent.users_file
+        self.templates_dir = parent.templates_dir
+        self.result: SaveResult | None = None
+
+    @override
+    def run(self) -> None:
+        try:
+            self.result = save_session(
+                self.snapshot,
+                global_file=self.global_file,
+                users_file=self.users_file,
+                templates_dir=self.templates_dir,
+                request=self.request,
+            )
+        except Exception:
+            logger.exception("Unexpected configuration save failure; scope={}", self.request.intent)
+            self.result = SaveResult((ValidationIssue(None, (), tr("config.save.unexpected_failure")),))
 
 
 class ConfigEditorWidget(QWidget):
-    """Fluent configuration editor with modular widgets and pydantic validation."""
+    """Own one editing session and its background save operation."""
 
-    def __init__(self) -> None:
+    config_saved = Signal()
+    save_finished = Signal(object)
+
+    def __init__(
+        self, *, global_file: Path | None = None, users_file: Path | None = None, templates_dir: Path | None = None
+    ) -> None:
         super().__init__()
-        self._users: list[dict[str, Any]] = []
-        self._current_user_row = -1
-        self._saved_snapshot: dict[str, Any] = {}
-
-        self._build_widgets()
+        self.global_file = GLOBAL_CONFIG_FILE if global_file is None else global_file
+        self.users_file = USERS_CONFIG_FILE if users_file is None else users_file
+        self.templates_dir = TEMPLATES_DIR if templates_dir is None else templates_dir
+        self._thread: _SaveThread | None = None
+        self._loader: _LoadThread | None = None
+        self._callback: Callable[[SaveResult], None] | None = None
+        self._runtime_active = False
+        self._sync_pending = False
+        self._show_save_message = True
+        self._issues: tuple[ValidationIssue, ...] = ()
+        self._issue_index = 0
+        self._load_errors: dict[_Section, str] = {}
+        self.session = ConfigEditSession({"users": []})
         self._build_layout()
-        self.load_from_disk()
+        self._start_load(_SECTIONS, startup=True)
+        if app := QApplication.instance():
+            app.aboutToQuit.connect(self.finish_pending_save)
 
-    def _build_widgets(self) -> None:
-        self.title_label = SubtitleLabel(tr("config.title"))
-
-        self.browser_cb = ComboBox()
-        self.browser_cb.addItems(BROWSER_TYPES)
-
-        self.log_level_cb = ComboBox()
-        self.log_level_cb.addItems(LOG_LEVELS)
-
-        self.language_cb = ComboBox()
-        self._language_codes = LANGUAGE_CODES
-        self._language_index = {code: index for index, code in enumerate(self._language_codes)}
-        self.language_cb.addItems([tr(f"language.{code.lower()}") for code in self._language_codes])
-
-        self.proxy_edit = LineEdit()
-        self.proxy_edit.setPlaceholderText(tr("config.placeholder.proxy"))
-
-        self.check_update_cb = CheckBox(tr("config.flag.check_update"))
-        self.disable_notifications_cb = CheckBox(tr("config.flag.disable_notifications"))
-
-        self.users_list = ListWidget()
-        self.users_list.currentRowChanged.connect(self._on_user_changed)
-
-        self.add_user_btn = PrimaryPushButton(tr("config.user.add"))
-        self.add_user_btn.clicked.connect(self._add_user)
-
-        self.remove_user_btn = PushButton(tr("config.user.remove"))
-        self.remove_user_btn.clicked.connect(self._remove_user)
-
-        self.user_detail_card = UserDetailCard(self)
+    @property
+    def is_saving(self) -> bool:
+        # Migration can commit a configuration, so the same action gate must cover both workers.
+        return self._thread is not None or self._loader is not None
 
     def _build_layout(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 16, 16, 16)
-        root.setSpacing(12)
-        root.addWidget(self.title_label)
+        root.setContentsMargins(0, 0, 0, 0)
+        header = QHBoxLayout()
+        self.title_label = SubtitleLabel(tr("config.title"))
+        self.status_label = BodyLabel()
+        header.addWidget(self.title_label)
+        header.addStretch()
+        header.addWidget(self.status_label)
+        self.save_global_button = PushButton(tr("config.save.global"))
+        self.save_users_button = PushButton(tr("config.save.users"))
+        self.save_global_button.clicked.connect(lambda: self.request_save(scope="global"))
+        self.save_users_button.clicked.connect(lambda: self.request_save(scope="users"))
+        self.reload_global_button = PushButton(tr("config.reload.global"))
+        self.reload_users_button = PushButton(tr("config.reload.users"))
+        self.reload_global_button.clicked.connect(lambda: self.reload_from_disk("global"))
+        self.reload_users_button.clicked.connect(lambda: self.reload_from_disk("users"))
+        header.addWidget(self.save_global_button)
+        header.addWidget(self.reload_global_button)
+        header.addWidget(self.save_users_button)
+        header.addWidget(self.reload_users_button)
+        root.addLayout(header)
+        self.runtime_hint = BodyLabel(tr("config.runtime.account_locked"))
+        self.runtime_hint.setWordWrap(True)
+        self.runtime_hint.hide()
+        root.addWidget(self.runtime_hint)
+        self.error_summary = BodyLabel()
+        self.error_summary.setWordWrap(True)
+        self.error_summary.setTextFormat(Qt.TextFormat.PlainText)
+        root.addWidget(self.error_summary)
+        self.error_button = PushButton(tr("config.errors.next"))
+        self.error_button.clicked.connect(self._focus_next_issue)
+        root.addWidget(self.error_button)
+        self.editing_host = QSplitter(Qt.Orientation.Horizontal)
+        self.editing_host.setChildrenCollapsible(False)
+        navigation = QWidget()
+        navigation.setMinimumWidth(170)
+        nav = QVBoxLayout(navigation)
+        nav.setContentsMargins(0, 0, 8, 0)
+        self.global_button = PushButton(tr("config.global.title"))
+        self.global_button.clicked.connect(self.select_globals)
+        nav.addWidget(self.global_button)
+        nav.addWidget(BodyLabel(tr("config.users.title")))
+        self.users_list = ListWidget()
+        self.users_list.currentRowChanged.connect(self._on_user_changed)
+        nav.addWidget(self.users_list, 1)
+        self.add_user_btn = PrimaryPushButton(tr("config.user.add"))
+        self.remove_user_btn = PushButton(tr("config.user.remove"))
+        self.add_user_btn.clicked.connect(self._add_user)
+        self.remove_user_btn.clicked.connect(self._remove_user)
+        nav.addWidget(self.add_user_btn)
+        nav.addWidget(self.remove_user_btn)
+        self.editing_host.addWidget(navigation)
+        self.global_form = ConfigForm(GLOBAL_FIELD_GROUPS)
+        self.user_detail_card = UserDetailCard(self.templates_dir)
+        self.global_form.field_changed.connect(lambda path, value: self._field_changed(None, path, value))
+        self.user_detail_card.field_changed.connect(self._user_field_changed)
+        self.details = QStackedWidget()
+        self.details.addWidget(self.global_form)
+        self.details.addWidget(self.user_detail_card)
+        self.editing_host.addWidget(self.details)
+        self.editing_host.setStretchFactor(0, 1)
+        self.editing_host.setStretchFactor(1, 4)
+        root.addWidget(self.editing_host, 1)
 
-        root.addWidget(self._build_global_card())
+    def reload_from_disk(self, section: _Section) -> None:
+        if self.is_saving:
+            return
+        dirty = self.session.has_global_changes() if section == "global" else self.session.has_users_changes()
+        if dirty:
+            answer = QMessageBox.question(
+                self,
+                tr(f"config.reload.{section}"),
+                tr(f"config.reload.confirm.{section}"),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self._start_load((section,), startup=False)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setChildrenCollapsible(False)
-        splitter.setHandleWidth(2)
-        splitter.addWidget(self._build_users_list_card())
-        splitter.addWidget(self.user_detail_card)
-        splitter.setStretchFactor(0, 2)
-        splitter.setStretchFactor(1, 5)
+    def _start_load(self, sections: tuple[_Section, ...], *, startup: bool) -> None:
+        self.editing_host.setEnabled(False)
+        self._loader = _LoadThread(self, sections, startup=startup)
+        self._loader.finished.connect(self._finish_load)
+        self._refresh_status()
+        self._loader.start()
 
-        root.addWidget(splitter, stretch=1)
+    @Slot()
+    def _finish_load(self) -> None:
+        loader = self._loader
+        if loader is None:
+            return
+        loader.wait()
+        self._loader = None
+        loader.deleteLater()
+        for section in loader.sections:
+            document = loader.documents.get(section)
+            if document is None:
+                path = self.global_file if section == "global" else self.users_file
+                self._load_errors[section] = tr("config.load.read_failed", path=path)
+                continue
+            self._load_errors.pop(section, None)
+            if section == "global":
+                self.session.replace_globals(document)
+                self.global_form.bind(self.session.globals)
+            else:
+                self.session.replace_users(document)
+        self._retain_other_issues(tuple(loader.documents))
+        self.editing_host.setEnabled(True)
+        self.global_form.setEnabled("global" not in self._load_errors)
+        self.global_button.setEnabled("global" not in self._load_errors)
+        for widget in (self.users_list, self.user_detail_card):
+            widget.setEnabled("users" not in self._load_errors)
+        if not loader.startup and "users" not in loader.documents:
+            self._refresh_users()
+            self._show_current_issues()
+            self._refresh_status()
+        elif self.session.selected_key is not None and "users" not in self._load_errors:
+            self.select_user(self.session.selected_key)
+        else:
+            self.select_globals()
 
-    def _build_global_card(self) -> QWidget:
-        card = ElevatedCardWidget(self)
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(10)
+    def _retain_other_issues(self, sections: tuple[_Section, ...]) -> None:
+        self._issues = tuple(
+            issue
+            for issue in self._issues
+            if issue.path and ("global" if issue.user_key is None else "users") not in sections
+        )
+        self._issue_index = 0
 
-        layout.addWidget(StrongBodyLabel(tr("config.global.title")))
+    def _refresh_users(self) -> None:
+        self.users_list.blockSignals(True)
+        try:
+            self.users_list.clear()
+            invalid_keys = {issue.user_key for issue in self._issues}
+            for user in self.session.users:
+                identifier = str(user.fields[("identifier",)] or tr("config.user.unnamed"))
+                if user.key in invalid_keys:
+                    identifier = "! " + identifier
+                self.users_list.addItem(identifier)
+            if self.session.selected_key is not None:
+                for row, user in enumerate(self.session.users):
+                    if user.key == self.session.selected_key:
+                        self.users_list.setCurrentRow(row)
+                        break
+            else:
+                self.users_list.setCurrentRow(-1)
+        finally:
+            self.users_list.blockSignals(False)
 
-        top_row = QHBoxLayout()
-        top_row.setSpacing(12)
+    def select_globals(self) -> None:
+        HelpHintButton.close_tip()
+        self.session.selected_key = None
+        self._refresh_users()
+        self.global_form.bind(self.session.globals)
+        self.details.setCurrentWidget(self.global_form)
+        self._show_current_issues()
+        self._refresh_status()
 
-        browser_col = QVBoxLayout()
-        browser_col.setSpacing(4)
-        browser_col.addWidget(BodyLabel(tr("config.global.browser")))
-        browser_col.addWidget(self.browser_cb)
+    def select_user(self, key: str) -> None:
+        HelpHintButton.close_tip()
+        user = self.session.get_user(key)
+        self.session.selected_key = key
+        self._refresh_users()
+        self.user_detail_card.bind(user.fields)
+        self.details.setCurrentWidget(self.user_detail_card)
+        self._show_current_issues()
+        self._refresh_status()
 
-        log_level_col = QVBoxLayout()
-        log_level_col.setSpacing(4)
-        log_level_col.addWidget(BodyLabel(tr("config.global.log_level")))
-        log_level_col.addWidget(self.log_level_cb)
+    def _on_user_changed(self, row: int) -> None:
+        if 0 <= row < len(self.session.users):
+            self.select_user(self.session.users[row].key)
 
-        language_col = QVBoxLayout()
-        language_col.setSpacing(4)
-        language_col.addWidget(BodyLabel(tr("config.global.language")))
-        language_col.addWidget(self.language_cb)
+    def _user_field_changed(self, path: FieldPath, value: RawValue) -> None:
+        if self.session.selected_key is not None:
+            if self._runtime_active and path[0] in {"identifier", "credentials"}:
+                current = self.session.get_user(self.session.selected_key)
+                self.user_detail_card.adapters[path].set_value(current.fields[path])
+                return
+            self._field_changed(self.session.selected_key, path, value)
 
-        proxy_col = QVBoxLayout()
-        proxy_col.setSpacing(4)
-        proxy_col.addWidget(BodyLabel(tr("config.global.proxy")))
-        proxy_col.addWidget(self.proxy_edit)
+    def _field_changed(self, key: str | None, path: FieldPath, value: RawValue) -> None:
+        previous = None
+        if self._issues and key is not None and path == ("auto_purchase",):
+            previous = self.session.get_user(key).fields[path]
+        self.session.set_value(key, path, value)
+        if self._issues:
+            remaining = tuple(
+                issue
+                for issue in self._issues
+                if issue.user_key != key
+                or issue.path[: len(path)] != path
+                or _unchanged_purchase_issue(issue, previous, value)
+            )
+            changed = len(remaining) != len(self._issues)
+            self._issues = remaining
+            if path == ("identifier",):
+                self._refresh_identifier_issues()
+            if changed or path == ("identifier",):
+                self._refresh_users()
+            self._show_current_issues()
+        elif path == ("identifier",):
+            self._refresh_users()
+        self._refresh_status()
 
-        top_row.addLayout(browser_col, 2)
-        top_row.addLayout(log_level_col, 2)
-        top_row.addLayout(language_col, 2)
-        top_row.addLayout(proxy_col, 4)
-        layout.addLayout(top_row)
+    def _refresh_identifier_issues(self) -> None:
+        if any(issue.code == "identifier_duplicate" for issue in self._issues):
+            self._issues = tuple(issue for issue in self._issues if issue.code != "identifier_duplicate")
+            self._issues += duplicate_identifier_issues(self.session)
+            self._issue_index = 0
 
-        flags_row = QHBoxLayout()
-        flags_row.setSpacing(10)
-        flags_row.addWidget(self.check_update_cb)
-        flags_row.addWidget(self.disable_notifications_cb)
-        flags_row.addStretch()
-        layout.addLayout(flags_row)
-        return card
+    def _add_user(self) -> None:
+        user = self.session.add_user()
+        self.select_user(user.key)
 
-    def _build_users_list_card(self) -> QWidget:
-        card = ElevatedCardWidget(self)
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(14, 12, 14, 12)
+    def _remove_user(self) -> None:
+        key = self.session.selected_key
+        if key is None:
+            return
+        identifier = self.session.get_user(key).fields[("identifier",)]
+        if (
+            QMessageBox.question(
+                self,
+                tr("config.user.remove_confirm.title"),
+                tr("config.user.remove_confirm.content", identifier=identifier),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        self.session.remove_user(key)
+        self._issues = tuple(issue for issue in self._issues if issue.user_key != key)
+        self._refresh_identifier_issues()
+        if self.session.selected_key is not None:
+            self.select_user(self.session.selected_key)
+        else:
+            self.select_globals()
 
-        layout.addWidget(StrongBodyLabel(tr("config.users.title")))
-        layout.addWidget(self.users_list, stretch=1)
-
-        actions = QHBoxLayout()
-        actions.addWidget(self.add_user_btn)
-        actions.addWidget(self.remove_user_btn)
-        layout.addLayout(actions)
-
-        return card
+    def has_unsaved_changes(self) -> bool:
+        return self.session.has_unsaved_changes()
 
     def infobar_options(self, *, duration: int = 3000) -> dict[str, Any]:
         return {
@@ -196,484 +370,161 @@ class ConfigEditorWidget(QWidget):
             "parent": self,
         }
 
-    def focus_save_error(self, result: ConfigSaveResult) -> None:
-        if result.user_index is None or result.field is None:
+    def set_runtime_active(self, active: bool) -> None:
+        if self._runtime_active == active:
             return
+        self._runtime_active = active
+        # A pending worker may still apply an older snapshot before editing resumes.
+        self._sync_pending = not active
+        self.runtime_hint.setVisible(active)
+        self.user_detail_card.set_account_locked(active)
+        self._refresh_status()
 
-        self.users_list.setCurrentRow(result.user_index)
-        field_widgets: dict[ConfigField, QWidget] = {
-            "identifier": self.user_detail_card.identifier_edit,
-            "token": self.user_detail_card.token_edit,
-            "template_file_id": self.user_detail_card.file_id_edit,
-            "template_coords": self.user_detail_card.coords_edit,
-            "template_source": self.user_detail_card.template_source_edit,
-            "selected_area": self.user_detail_card.selected_area_edit,
-            "preferred_colors": self.user_detail_card.preferred_colors_editor,
-            "min_paint_charges": self.user_detail_card.min_charges_spin,
-            "max_paint_charges": self.user_detail_card.max_charges_spin,
-            "auto_purchase": self.user_detail_card.auto_purchase_cb,
-        }
-        QTimer.singleShot(0, field_widgets[result.field].setFocus)
+    def _refresh_status(self) -> None:
+        if self._sync_pending and not self.is_saving:
+            self._sync_pending = False
+            self.session.sync_credentials(UsersConfig.committed_credentials(self.users_file))
+            if self.session.selected_key is not None:
+                current = self.session.get_user(self.session.selected_key)
+                for name in ("token", "cf_clearance"):
+                    path = ("credentials", name)
+                    self.user_detail_card.adapters[path].set_value(current.fields[path])
+        editable = not self._runtime_active and "users" not in self._load_errors
+        self.add_user_btn.setEnabled(editable)
+        self.remove_user_btn.setEnabled(editable and self.session.selected_key is not None)
+        self.save_global_button.setEnabled(not self.is_saving and "global" not in self._load_errors)
+        self.save_users_button.setEnabled(not self.is_saving and "users" not in self._load_errors)
+        self.reload_global_button.setEnabled(not self.is_saving)
+        self.reload_users_button.setEnabled(not self.is_saving)
+        status = "saving" if self.is_saving else "modified" if self.has_unsaved_changes() else "saved"
+        self.status_label.setText(tr("config.status." + status))
+        summary = tr("config.errors.count", count=len(self._issues))
+        root_messages = dict.fromkeys(issue.message for issue in self._issues if not issue.path)
+        if root_messages:
+            summary += "\n" + "\n".join(root_messages)
+        messages = list(self._load_errors.values())
+        if self._issues:
+            messages.append(summary)
+        self.error_summary.setText("\n".join(messages))
+        self.error_summary.setVisible(bool(messages))
+        self.error_button.setVisible(bool(self._issues))
+        self.error_button.setEnabled(not self.is_saving)
 
-    def _current_language_code(self) -> str:
-        index = self.language_cb.currentIndex()
-        if 0 <= index < len(self._language_codes):
-            return self._language_codes[index]
-        return "zh_CN"
+    def _show_current_issues(self) -> None:
+        key = self.session.selected_key
+        form = self.global_form if key is None else self.user_detail_card
+        form.show_issues(tuple(issue for issue in self._issues if issue.user_key == key))
 
-    def _validation_result(self, exc: ValidationError) -> ConfigSaveResult:
-        error = exc.errors(include_url=False, include_context=False, include_input=False)[0]
-        location = error.get("loc", ())
-        detail = str(error.get("msg") or tr("config.validation.invalid_value"))
-        user_index = (
-            location[1] if len(location) > 1 and location[0] == "users" and isinstance(location[1], int) else None
-        )
-        if user_index is None or not 0 <= user_index < len(self._users):
-            return ConfigSaveResult(error=tr("config.validation.invalid_value", detail=detail))
+    def _focus_next_issue(self) -> None:
+        if self._issues:
+            self.focus_issue(self._issues[self._issue_index % len(self._issues)])
 
-        location_parts = {str(part) for part in location[2:]}
-        field: ConfigField | None = None
-        if "identifier" in location_parts:
-            field = "identifier"
-        elif "token" in location_parts or "credentials" in location_parts:
-            field = "token"
-        elif "file_id" in location_parts:
-            field = "template_file_id"
-        elif "coords" in location_parts:
-            field = "template_coords"
-        elif "selected_area" in location_parts:
-            field = "selected_area"
-        elif "preferred_colors" in location_parts:
-            field = "preferred_colors"
-        elif "min_paint_charges" in location_parts:
-            field = "min_paint_charges"
-        elif "max_paint_charges" in location_parts:
-            field = "max_paint_charges"
-        elif "auto_purchase" in location_parts:
-            field = "auto_purchase"
-
-        identifier = str(self._users[user_index].get("identifier") or user_index + 1)
-        return ConfigSaveResult(
-            error=tr("config.validation.user_invalid", identifier=identifier, detail=detail),
-            user_index=user_index,
-            field=field,
-        )
-
-    def _snapshot(self) -> dict[str, Any]:
-        return {
-            "users": deepcopy(self._users),
-            "browser": self.browser_cb.currentText(),
-            "proxy": self.proxy_edit.text().strip(),
-            "log_level": self.log_level_cb.currentText(),
-            "check_update": self.check_update_cb.isChecked(),
-            "disable_notifications": self.disable_notifications_cb.isChecked(),
-            "language": self._current_language_code(),
-        }
-
-    def has_unsaved_changes(self) -> bool:
-        try:
-            self._store_current_user()
-        except Exception:
-            logger.exception(
-                "Failed to inspect unsaved GUI configuration changes; config_file={!s}, current_user_row={}, "
-                "user_count={}; treating draft as modified",
-                CONFIG_FILE,
-                self._current_user_row,
-                len(self._users),
-            )
-            return True
-        return self._snapshot() != self._saved_snapshot
-
-    def load_from_disk(self) -> None:
-        raw: dict[str, Any] = {}
-        if CONFIG_FILE.is_file():
-            try:
-                raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            except Exception as exc:
-                logger.exception(
-                    "Failed to read GUI configuration; config_file={!s}; loading default editor values",
-                    CONFIG_FILE,
-                )
-                InfoBar.warning(
-                    title=tr("config.title"),
-                    content=tr("config.load.parse_failed", detail=str(exc)),
-                    **self.infobar_options(),
-                )
-
-        language = str(raw.get("language") or "zh_CN")
-        self.language_cb.setCurrentIndex(self._language_index.get(language, 0))
-
-        self.browser_cb.setCurrentText(str(raw.get("browser") or "chromium"))
-        self.log_level_cb.setCurrentText(str(raw.get("log_level") or "DEBUG"))
-        self.proxy_edit.setText(str(raw.get("proxy") or ""))
-        self.check_update_cb.setChecked(bool(raw.get("check_update", True)))
-        self.check_update_cb.setToolTip(tr("config.flag.check_update.tooltip"))
-        self.disable_notifications_cb.setChecked(bool(raw.get("disable_notifications", False)))
-        self.disable_notifications_cb.setToolTip(tr("config.flag.disable_notifications.tooltip"))
-
-        users = raw.get("users")
-        if not isinstance(users, list):
-            users = []
-        self._users = [normalize_user(u) for u in users if isinstance(u, dict)]
-
-        if not self._users:
-            self._users = [default_user("user-1")]
-
-        self.users_list.clear()
-        for user in self._users:
-            self.users_list.addItem(str(user["identifier"]))
-
-        self.users_list.setCurrentRow(0)
-        self._saved_snapshot = self._snapshot()
-
-    def _on_user_changed(self, row: int) -> None:
-        if self._current_user_row >= 0:
-            try:
-                self._store_current_user()
-            except Exception as exc:
-                logger.exception(
-                    "Failed to store user draft before switching users; config_file={!s}, previous_user_row={}, "
-                    "requested_user_row={}, user_count={}; keeping previous selection",
-                    CONFIG_FILE,
-                    self._current_user_row,
-                    row,
-                    len(self._users),
-                )
-                InfoBar.warning(
-                    title=tr("config.title"),
-                    content=tr("config.user.switch_failed", detail=str(exc)),
-                    **self.infobar_options(),
-                )
-                self.users_list.blockSignals(True)
-                self.users_list.setCurrentRow(self._current_user_row)
-                self.users_list.blockSignals(False)
-                return
-
-        if row < 0 or row >= len(self._users):
-            self._current_user_row = -1
-            return
-
-        self._current_user_row = row
-        self._load_user(row)
-
-    def _load_user(self, row: int) -> None:
-        user = self._users[row]
-        self.user_detail_card.user_loaded.emit(user)
-
-    def _store_current_user(self) -> None:
-        row = self._current_user_row
-        if row < 0 or row >= len(self._users):
-            return
-
-        try:
-            user = self.user_detail_card.save_to_user()
-        except ValueError as exc:
-            raise _ConfigFieldError(
-                tr("config.validation.selected_area_format"),
-                user_index=row,
-                field="selected_area",
-            ) from exc
-
-        self._users[row] = user
-
-        if (item := self.users_list.item(row)) is not None:
-            item.setText(str(user.get("identifier") or f"user-{row + 1}"))
-
-    def _add_user(self) -> None:
-        if self._current_user_row >= 0:
-            try:
-                self._store_current_user()
-            except Exception as exc:
-                logger.exception(
-                    "Failed to store user draft before adding a user; config_file={!s}, current_user_row={}, "
-                    "user_count={}",
-                    CONFIG_FILE,
-                    self._current_user_row,
-                    len(self._users),
-                )
-                InfoBar.warning(
-                    title=tr("config.title"),
-                    content=tr("config.user.add_failed", detail=str(exc)),
-                    **self.infobar_options(duration=-1),
-                )
-                return
-
-        base = "user"
-        idx = 1
-        existing = {str(u.get("identifier")) for u in self._users}
-        while f"{base}-{idx}" in existing:
-            idx += 1
-
-        user = default_user(f"{base}-{idx}")
-        self._users.append(user)
-        self.users_list.addItem(str(user["identifier"]))
-        self.users_list.setCurrentRow(self.users_list.count() - 1)
-
-    def _remove_user(self) -> None:
-        row = self.users_list.currentRow()
-        if row < 0 or row >= len(self._users):
-            return
-
-        if len(self._users) == 1:
-            InfoBar.warning(
-                title=tr("config.title"),
-                content=tr("config.user.at_least_one"),
-                **self.infobar_options(),
-            )
-            return
-        identifier = str(self._users[row].get("identifier") or "")
-        choice = QMessageBox.question(
-            self,
-            tr("config.user.remove_confirm.title"),
-            tr("config.user.remove_confirm.content", identifier=identifier),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if choice != QMessageBox.StandardButton.Yes:
-            return
-
-        # Mutating the list emits currentRowChanged, which would make _on_user_changed
-        # flush the detail card (still holding the removed user) into a now-shifted row.
-        self.users_list.blockSignals(True)
-        del self._users[row]
-        self.users_list.takeItem(row)
-        target = min(row, len(self._users) - 1)
-        self.users_list.setCurrentRow(target)
-        self.users_list.blockSignals(False)
-
-        self._current_user_row = -1
-        self._on_user_changed(target)
-
-    def save_to_disk(self, show_message: bool = True) -> ConfigSaveResult:
-        selected_language = self._current_language_code()
-        stage = "store_current_user"
-        user_index = self._current_user_row
-        source = ""
-        dest: Path | None = None
-        try:
-            self._store_current_user()
-            source_user_indices: list[int] = []
-
-            users_payload: list[dict[str, Any]] = []
-            seen_identifiers: set[str] = set()
-            for user_index, user in enumerate(self._users):
-                stage = "validate_user"
-                dest = None
-                identifier = str(user["identifier"] or "").strip()
-                token = str(user["credentials"]["token"] or "").strip()
-                file_id = str(user["template"]["file_id"] or "").strip()
-                coords_text = str(user["template"]["coords"] or "").strip()
-                source = str(user.get("_template_source") or "").strip()
-
-                if not identifier:
-                    raise _ConfigFieldError(
-                        tr("config.validation.identifier_empty"),
-                        user_index=user_index,
-                        field="identifier",
-                    )
-                if identifier in seen_identifiers:
-                    raise _ConfigFieldError(
-                        tr("config.validation.identifier_duplicate", identifier=identifier),
-                        user_index=user_index,
-                        field="identifier",
-                    )
-                seen_identifiers.add(identifier)
-                if not token:
-                    raise _ConfigFieldError(
-                        tr("config.validation.token_empty", identifier=identifier),
-                        user_index=user_index,
-                        field="token",
-                    )
-                if not file_id:
-                    raise _ConfigFieldError(
-                        tr("config.validation.template_file_id_empty", identifier=identifier),
-                        user_index=user_index,
-                        field="template_file_id",
-                    )
-                if not coords_text:
-                    raise _ConfigFieldError(
-                        tr("config.validation.template_coords_empty", identifier=identifier),
-                        user_index=user_index,
-                        field="template_coords",
-                    )
-
-                try:
-                    coords = WplacePixelCoords.parse(coords_text)
-                except ValueError as exc:
-                    raise _ConfigFieldError(
-                        tr("config.validation.template_coords_invalid", identifier=identifier),
-                        user_index=user_index,
-                        field="template_coords",
-                    ) from exc
-
-                selected_area = user["selected_area"]
-                if selected_area is not None:
-                    x, y, width, height = selected_area
-                    if x < 0 or y < 0:
-                        raise _ConfigFieldError(
-                            tr("config.validation.selected_area_origin", identifier=identifier),
-                            user_index=user_index,
-                            field="selected_area",
-                        )
-                    if width <= 0 or height <= 0:
-                        raise _ConfigFieldError(
-                            tr("config.validation.selected_area_size", identifier=identifier),
-                            user_index=user_index,
-                            field="selected_area",
-                        )
-
-                min_charges = int(user["min_paint_charges"])
-                max_charges = user["max_paint_charges"]
-                if max_charges is not None and int(max_charges) < min_charges:
-                    raise _ConfigFieldError(
-                        tr("config.validation.max_charges_too_low", identifier=identifier),
-                        user_index=user_index,
-                        field="max_paint_charges",
-                    )
-
-                user_payload = {
-                    "identifier": identifier,
-                    "credentials": {
-                        "token": token,
-                        "cf_clearance": user["credentials"]["cf_clearance"] or None,
-                    },
-                    "template": {
-                        "file_id": file_id,
-                        "coords": {
-                            "tlx": coords.tlx,
-                            "tly": coords.tly,
-                            "pxx": coords.pxx,
-                            "pxy": coords.pxy,
-                        },
-                    },
-                    "selected_area": selected_area,
-                    "preferred_colors": user["preferred_colors"],
-                    "paint_input_mode": user["paint_input_mode"],
-                    "auto_purchase": user["auto_purchase"],
-                    "min_paint_charges": min_charges,
-                    "max_paint_charges": max_charges,
-                }
-
-                stage = "prepare_template"
-                if source:
-                    src = Path(source)
-                    if not src.is_file():
-                        raise _ConfigFieldError(
-                            tr("config.validation.template_source_missing", path=source),
-                            user_index=user_index,
-                            field="template_source",
-                        )
-                    dest = TEMPLATES_DIR / f"{file_id}.png"
-                    TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
-                    if src.resolve() != dest.resolve():
-                        shutil.copy2(src, dest)
-                    source_user_indices.append(user_index)
-                else:
-                    dest = TEMPLATES_DIR / f"{file_id}.png"
-                    if not dest.is_file() or dest.stat().st_size == 0:
-                        raise _ConfigFieldError(
-                            tr("config.validation.template_image_missing", path=dest),
-                            user_index=user_index,
-                            field="template_source",
-                        )
-
-                users_payload.append(user_payload)
-
-            payload: dict[str, Any] = {
-                "users": users_payload,
-                "browser": self.browser_cb.currentText(),
-                "proxy": self.proxy_edit.text().strip() or None,
-                "log_level": self.log_level_cb.currentText(),
-                "check_update": self.check_update_cb.isChecked(),
-                "disable_notifications": self.disable_notifications_cb.isChecked(),
-                "language": selected_language,
-            }
-
-            stage = "validate_config"
-            config = Config.model_validate(payload)
-            stage = "export_config_schema"
-            export_config_schema()
-            stage = "save_config"
-            config.save()
-            stage = "refresh_saved_draft"
-            for user_index in source_user_indices:
-                self._users[user_index]["_template_source"] = ""
-            if self._current_user_row in source_user_indices:
-                self.user_detail_card.template_source_edit.clear()
-            self._saved_snapshot = self._snapshot()
-
-        except _ConfigFieldError as exc:
-            logger.exception(
-                "Failed to save GUI configuration: invalid field; config_file={!s}, stage={}, user_index={}, "
-                "field={}, user_count={}, show_message={}",
-                CONFIG_FILE,
-                stage,
-                exc.user_index,
-                exc.field,
-                len(self._users),
-                show_message,
-            )
-            result = ConfigSaveResult(error=str(exc), user_index=exc.user_index, field=exc.field)
-            if show_message:
-                InfoBar.error(
-                    title=tr("config.save.validation_error.title"),
-                    content=result.error or tr("controller.invalid_config.content"),
-                    **self.infobar_options(duration=-1),
-                )
-                self.focus_save_error(result)
-            return result
-        except ValidationError as exc:
-            result = self._validation_result(exc)
-            logger.exception(
-                "Failed to validate GUI configuration; config_file={!s}, user_index={}, field={}, "
-                "validation_error_count={}, user_count={}, show_message={}",
-                CONFIG_FILE,
-                result.user_index,
-                result.field,
-                exc.error_count(),
-                len(self._users),
-                show_message,
-            )
-            if show_message:
-                InfoBar.error(
-                    title=tr("config.save.validation_error.title"),
-                    content=result.error,
-                    **self.infobar_options(duration=-1),
-                )
-            return result
-        except Exception as exc:
-            logger.exception(
-                "Failed to save GUI configuration; config_file={!s}, stage={}, current_user_row={}, "
-                "processing_user_index={}, user_count={}, template_source={!r}, template_destination={!s}, "
-                "show_message={}",
-                CONFIG_FILE,
-                stage,
-                self._current_user_row,
-                user_index,
-                len(self._users),
-                source,
-                dest,
-                show_message,
-            )
-            result = ConfigSaveResult(error=str(exc))
-            if show_message:
-                InfoBar.error(
-                    title=tr("config.save.failed.title"),
-                    content=result.error,
-                    **self.infobar_options(duration=-1),
-                )
-            return result
+    def focus_issue(self, issue: ValidationIssue) -> None:
+        if issue.user_key is None:
+            self.select_globals()
+            form = self.global_form
         else:
+            self.select_user(issue.user_key)
+            form = self.user_detail_card
+        form.focus_field(issue.path)
+        if issue in self._issues:
+            self._issue_index = self._issues.index(issue) + 1
+
+    def focus_save_error(self, result: SaveResult) -> None:
+        if result.issues:
+            self.focus_issue(result.issues[0])
+
+    def request_save(
+        self,
+        callback: Callable[[SaveResult], None] | None = None,
+        *,
+        show_message: bool = True,
+        scope: SaveIntent = "all",
+    ) -> None:
+        request = SaveRequest.resolve(self.session, scope, runtime_active=self._runtime_active)
+        message = (
+            tr("config.save.busy")
+            if self.is_saving
+            else next((self._load_errors[key] for key in request.check if key in self._load_errors), None)
+        )
+        if message:
+            result = SaveResult((ValidationIssue(None, (), message),))
             if show_message:
+                InfoBar.error(tr("config.save.failed.title"), message, **self.infobar_options(duration=-1))
+            self.save_finished.emit(result)
+            if callback:
+                callback(result)
+            return
+        self._callback = callback
+        self._show_save_message = show_message
+        self._thread = _SaveThread(self, request)
+        self._thread.finished.connect(self._finish_save)
+        self.editing_host.setEnabled(False)
+        HelpHintButton.close_tip()
+        self._refresh_status()
+        self._thread.start()
+
+    @Slot()
+    def _finish_save(self) -> None:
+        thread = self._thread
+        if thread is None:
+            return
+        thread.wait()
+        result = thread.result or SaveResult((ValidationIssue(None, (), tr("config.save.unexpected_failure")),))
+        self._thread = None
+        thread.deleteLater()
+        callback, self._callback = self._callback, None
+        self.editing_host.setEnabled(True)
+        if "global" in result.saved_scopes:
+            self.session.accept_saved_globals(thread.snapshot)
+            self.global_form.bind(self.session.globals)
+        if "users" in result.saved_scopes:
+            self.session.accept_saved_users(thread.snapshot)
+            if self.session.selected_key is not None:
+                self.user_detail_card.bind(self.session.get_user(self.session.selected_key).fields)
+        self._retain_other_issues(thread.request.check)
+        self._issues = result.issues + self._issues
+        self._refresh_users()
+        self._show_current_issues()
+        self._refresh_status()
+        if result.saved_scopes:
+            self.config_saved.emit()
+        if result.success:
+            if self._show_save_message and result.saved_scopes:
+                paths = [
+                    str(self.global_file if section == "global" else self.users_file)
+                    for section in _SECTIONS
+                    if section in result.saved_scopes
+                ]
                 InfoBar.success(
-                    title=tr("config.save.success.title"),
-                    content=tr("config.save.success.content", path=CONFIG_FILE),
+                    tr("config.save.success.title"),
+                    tr("config.save.success.content", path=", ".join(paths)),
                     **self.infobar_options(),
                 )
-                if selected_language != lang.get_language():
+                if "global" in result.saved_scopes and self.session.globals[("language",)] != lang.get_language():
                     InfoBar.info(
-                        title=tr("config.language.change_pending.title"),
-                        content=tr("config.language.change_pending.content"),
+                        tr("config.language.change_pending.title"),
+                        tr("config.language.change_pending.content"),
                         **self.infobar_options(),
                     )
-            return ConfigSaveResult()
+        elif self._show_save_message:
+            InfoBar.error(tr("config.save.failed.title"), result.error or "", **self.infobar_options(duration=-1))
+            self.focus_save_error(result)
+        self.save_finished.emit(result)
+        if callback:
+            callback(result)
+
+    @Slot()
+    def finish_pending_save(self) -> None:
+        if self._loader is not None:
+            self._finish_load()
+        if self._thread is not None:
+            self._thread.wait()
+            self._finish_save()
+
+    @override
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self.is_saving:
+            event.ignore()
+        else:
+            super().closeEvent(event)

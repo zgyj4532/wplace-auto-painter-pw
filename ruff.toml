@@ -1,5 +1,5 @@
 line-length = 120
-target-version = "py314"
+target-version = "py315"
 
 [format]
 quote-style = "double"
@@ -96,5 +96,8 @@ keep-runtime-typing = true
   "SLF001", # private-member-access  # regression tests pin internal invariants
 ]
 "scripts/*.py" = [
+  "T201",   # print
+]
+"*.spec" = [
   "T201",   # print
 ]

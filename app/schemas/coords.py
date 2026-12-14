@@ -1,10 +1,8 @@
 import math
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, NamedTuple, Self
-
-if TYPE_CHECKING:
-    from collections.abc import Iterable
+from typing import NamedTuple, Self
+lazy from collections.abc import Iterable
 
 SCALE_X = 325949.3234522017
 SCALE_Y = -325949.3234522014
@@ -41,6 +39,13 @@ class WplacePixelCoords:
     tly: int  # tile Y, 0 to 2047
     pxx: int  # pixel X within the tile, 0 to 999
     pxy: int  # pixel Y within the tile, 0 to 999
+
+    def validate_bounds(self) -> Self:
+        if not (0 <= self.tlx <= 2047 and 0 <= self.tly <= 2047):
+            raise ValueError(f"Invalid coords: {self.as_tuple()}")
+        if not (0 <= self.pxx < WPLACE_TILE_SIZE and 0 <= self.pxy < WPLACE_TILE_SIZE):
+            raise ValueError(f"Invalid coords: {self.as_tuple()}")
+        return self
 
     def human_repr(self) -> str:
         return f"({self.tlx}, {self.tly}) + ({self.pxx}, {self.pxy})"
@@ -93,11 +98,7 @@ class WplacePixelCoords:
             raise ValueError(f"Invalid coords: {s}")
 
         tlx, tly, pxx, pxy = (int(value) for value in number_texts)
-        if not (0 <= tlx <= 2047 and 0 <= tly <= 2047):
-            raise ValueError(f"Invalid coords: {s}")
-        if not (0 <= pxx <= 999 and 0 <= pxy <= 999):
-            raise ValueError(f"Invalid coords: {s}")
-        return cls(tlx, tly, pxx, pxy)
+        return cls(tlx, tly, pxx, pxy).validate_bounds()
 
     def fix_with(self, other: WplacePixelCoords) -> tuple[WplacePixelCoords, WplacePixelCoords]:
         (x1, y1), (x2, y2) = self.to_abs(), other.to_abs()

@@ -1,19 +1,17 @@
 import contextlib
-import dataclasses
-import datetime
+import datetime as dt
 import enum
 import functools
 from contextvars import ContextVar
 from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, Self, cast
+lazy import dataclasses
+lazy from collections.abc import Callable, Iterable
 
-from lru import LRU
 from pydantic import BaseModel
+lazy from lru import LRU
 
-from app.log import escape_tag
-
-if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+lazy from app.log import escape_tag
 
 DATETIME_FIELDS = [
     "year",
@@ -61,7 +59,7 @@ class _Style:
 style = _Style()
 
 
-class _Unset(Enum):
+class _Unset(enum.Enum):
     UNSET = enum.auto()
 
 
@@ -257,9 +255,9 @@ class Highlight:
     def _(cls, data: tuple[object]) -> str:
         return cls._seq(map(cls.apply, data), "()")
 
-    @register(datetime.datetime)
+    @register(dt.datetime)
     @classmethod
-    def _(cls, data: datetime.datetime) -> str:
+    def _(cls, data: dt.datetime) -> str:
         attrs = [cls.apply(getattr(data, name)) for name in DATETIME_FIELDS]
         if data.tzinfo is not None:
             attrs.append(style.ly(data.tzinfo))

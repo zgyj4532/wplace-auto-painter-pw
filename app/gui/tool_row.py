@@ -1,10 +1,14 @@
-from collections.abc import Callable
+lazy from collections.abc import Callable
 
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QHBoxLayout, QWidget
-from qfluentwidgets import CaptionLabel, PrimaryPushButton, PushButton
+from PySide6.QtWidgets import QWidget
+lazy from PySide6.QtWidgets import QHBoxLayout
+lazy from qfluentwidgets import CaptionLabel, PrimaryPushButton, PushButton
 
-from app.i18n import tr
+lazy from app.i18n import tr
+lazy from app.log import logger
+
+lazy from .runtime import RuntimeState, can_stop, runtime_active
 
 
 class ToolRowWidget(QWidget):
@@ -33,7 +37,12 @@ class ToolRowWidget(QWidget):
         self.start_btn.clicked.connect(on_start)
         self.stop_btn.clicked.connect(on_stop)
         self.save_btn.clicked.connect(on_save)
-        self.exit_btn.clicked.connect(on_exit)
+
+        def exit_clicked() -> None:
+            logger.info("User clicked GUI exit button")
+            on_exit()
+
+        self.exit_btn.clicked.connect(exit_clicked)
 
         layout.addWidget(self.start_btn)
         layout.addWidget(self.stop_btn)
@@ -44,7 +53,7 @@ class ToolRowWidget(QWidget):
 
         self.state_changed.connect(self.set_runtime_state)
 
-    def set_runtime_state(self, state: str) -> None:
-        self.start_btn.setEnabled(state not in {"running", "stopping"})
-        self.stop_btn.setEnabled(state == "running")
+    def set_runtime_state(self, state: RuntimeState) -> None:
+        self.start_btn.setEnabled(not runtime_active(state))
+        self.stop_btn.setEnabled(can_stop(state))
         self.status_label.setText(tr("main.status", state=tr(f"runtime.state.{state}", state=state)))
